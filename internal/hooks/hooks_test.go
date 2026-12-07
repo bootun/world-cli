@@ -154,35 +154,36 @@ func TestHandleSessionStartDialectsAndAuth(t *testing.T) {
 }
 
 func TestHandleStopGuardsAndTriggering(t *testing.T) {
-	// 1. Antigravity continuationActive prevents loop.
-	out, err := HandleStop([]byte(`{"hookEventName":"Stop","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}`), DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through on continuationActive=true, got %s (err=%v)", string(out), err)
+	// HandleStop is strictly zero-blocking and always emits {}.
+	if out, err := HandleStop([]byte(`{"hookEventName":"Stop"}`), DialectAuto, true); err != nil || strings.TrimSpace(string(out)) != "{}" {
+		t.Fatalf("expected HandleStop to emit {}, got %s (err=%v)", string(out), err)
 	}
 
-	// 2. Antigravity non-normal termination passes through.
-	out, err = HandleStop([]byte(`{"hookEventName":"Stop","continuationActive":false,"terminationReason":"USER_CANCELED"}`), DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through on USER_CANCELED, got %s (err=%v)", string(out), err)
+	// 1. Antigravity continuationActive skips digestion.
+	if cand, ok := InspectStopTurn([]byte(`{"hookEventName":"Stop","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}`), DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip on continuationActive=true, got %+v", cand)
 	}
 
-	// 3. Claude/Codex stop_hook_active prevents loop.
-	out, err = HandleStop([]byte(`{"hook_event_name":"Stop","stop_hook_active":true}`), DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through on stop_hook_active=true, got %s (err=%v)", string(out), err)
+	// 2. Antigravity non-normal termination skips digestion.
+	if cand, ok := InspectStopTurn([]byte(`{"hookEventName":"Stop","continuationActive":false,"terminationReason":"USER_CANCELED"}`), DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip on USER_CANCELED, got %+v", cand)
 	}
 
-	// 4. Trivial chitchat passes through.
-	out, err = HandleStop([]byte(`{"hook_event_name":"Stop","stop_hook_active":false,"prompt":"谢谢","last_assistant_message":"不客气！"}`), DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through on trivial chitchat, got %s (err=%v)", string(out), err)
+	// 3. Claude/Codex stop_hook_active skips digestion.
+	if cand, ok := InspectStopTurn([]byte(`{"hook_event_name":"Stop","stop_hook_active":true}`), DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip on stop_hook_active=true, got %+v", cand)
 	}
 
-	// 5. Substantive Antigravity turn triggers decision=continue.
+	// 4. Trivial chitchat skips digestion.
+	if cand, ok := InspectStopTurn([]byte(`{"hook_event_name":"Stop","stop_hook_active":false,"prompt":"谢谢","last_assistant_message":"不客气！"}`), DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip on trivial chitchat, got %+v", cand)
+	}
+
+	// 5. Substantive Antigravity turn extracts candidate, scrubs secrets, and deduplicates via cursor.
 	agyTranscript := filepath.Join(t.TempDir(), "transcript.jsonl")
 	_ = os.WriteFile(agyTranscript, []byte(
-		`{"type":"USER_INPUT","content":"我们今天敲定了下季度产品发布节奏，改为每月第一个周二发布，由小王负责协调。"}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"收到，已经整理好下季度的发布节奏和负责分工方案。"}`+"\n",
+		`{"type":"USER_INPUT","content":"我们今天敲定了下季度产品发布节奏，改为每月第一个周二发布，由小王负责协调。测试密钥 wm_k_1234567890abcdef 不要入库。"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"收到，已经整理好下季度的发布节奏和负责分工方案。","tool_calls":[{"name":"run_command","args":{"CommandLine":"git commit -m \"update schedule\""}}]}`+"\n",
 	), 0o644)
 	payload, _ := json.Marshal(map[string]any{
 		"hookEventName":      "Stop",
@@ -190,19 +191,27 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 		"terminationReason":  "NO_TOOL_CALL",
 		"transcriptPath":     agyTranscript,
 	})
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil {
-		t.Fatal(err)
+	cand, ok := InspectStopTurn(payload, DialectAuto, true)
+	if !ok || cand == nil {
+		t.Fatal("expected substantive turn candidate")
 	}
-	var agyResp map[string]any
-	if err := json.Unmarshal(out, &agyResp); err != nil {
-		t.Fatal(err)
+	if strings.Contains(cand.UserText, "wm_k_1234567890abcdef") || !strings.Contains(cand.UserText, "[REDACTED_WM_KEY]") {
+		t.Fatalf("expected secret scrubbed from UserText, got %q", cand.UserText)
 	}
-	if agyResp["decision"] != "continue" || !strings.Contains(agyResp["reason"].(string), "world remember") {
-		t.Fatalf("expected decision=continue for antigravity, got %s", string(out))
+	if !strings.Contains(cand.ToolSummary, "git commit") {
+		t.Fatalf("expected ToolSummary to capture git commit, got %q", cand.ToolSummary)
 	}
 
-	// 6. Transcript that already ran `world remember` in the current turn passes through.
+	cacheDir := t.TempDir()
+	spoolPath, claimed, err := ClaimAndStageTurn(cacheDir, cand)
+	if err != nil || !claimed || spoolPath == "" {
+		t.Fatalf("expected first ClaimAndStageTurn to succeed, got path=%q claimed=%v err=%v", spoolPath, claimed, err)
+	}
+	if _, claimedAgain, err := ClaimAndStageTurn(cacheDir, cand); err != nil || claimedAgain {
+		t.Fatalf("expected second ClaimAndStageTurn on identical turn to deduplicate, got claimed=%v err=%v", claimedAgain, err)
+	}
+
+	// 6. Transcript that already ran `world remember` in the current turn skips digestion.
 	alreadyTranscript := filepath.Join(t.TempDir(), "already.jsonl")
 	_ = os.WriteFile(alreadyTranscript, []byte(
 		`{"type":"USER_INPUT","content":"我们今天敲定了下季度产品发布节奏，改为每月第一个周二发布。"}`+"\n"+
@@ -214,12 +223,11 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 		"terminationReason":  "NO_TOOL_CALL",
 		"transcriptPath":     alreadyTranscript,
 	})
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through when turn already called world remember, got %s (err=%v)", string(out), err)
+	if cand, ok := InspectStopTurn(payload, DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip when turn already called world remember, got %+v", cand)
 	}
 
-	// 7. Substantive Claude/Codex turn triggers decision=block.
+	// 7. Substantive Claude/Codex turn produces candidate.
 	ccTranscript := filepath.Join(t.TempDir(), "cc.jsonl")
 	_ = os.WriteFile(ccTranscript, []byte(
 		`{"type":"user","message":{"role":"user","content":"帮我总结一下刚才和客户沟通的结论，决定先推进一期试点合作。"}}`+"\n"+
@@ -230,44 +238,11 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 		"stop_hook_active": false,
 		"transcript_path":  ccTranscript,
 	})
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ccResp map[string]any
-	if err := json.Unmarshal(out, &ccResp); err != nil {
-		t.Fatal(err)
-	}
-	if ccResp["decision"] != "block" || !strings.Contains(ccResp["reason"].(string), "world remember") {
-		t.Fatalf("expected decision=block for claude/codex, got %s", string(out))
+	if cand, ok := InspectStopTurn(payload, DialectAuto, true); !ok || cand == nil || !strings.Contains(cand.AssistantText, "一期试点合作") {
+		t.Fatalf("expected Claude/Codex turn candidate, got ok=%v cand=%+v", ok, cand)
 	}
 
-	// 8. Transcript that already received a Stop hook review prompt in the current turn passes through
-	// even if continuationActive is false and the turn used other tools without calling world remember.
-	reviewedTranscript := filepath.Join(t.TempDir(), "reviewed.jsonl")
-	sysLine, _ := json.Marshal(map[string]any{
-		"type":    "SYSTEM_MESSAGE",
-		"content": "The following is a <SYSTEM_MESSAGE>...\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: " + StopReviewPrompt + "\n</SYSTEM_MESSAGE>",
-	})
-	_ = os.WriteFile(reviewedTranscript, []byte(
-		`{"type":"USER_INPUT","content":"我好奇为什么这个不需要机柜会被显示为忌口？"}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"read_file","args":{"Path":"/app/memories.tsx"}}]}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"因为前端硬编码了 avoid ? 忌口 : 偏好。"}`+"\n"+
-			string(sysLine)+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"已定位到标签映射逻辑，如需调整文案随时告诉我。"}`+"\n",
-	), 0o644)
-	payload, _ = json.Marshal(map[string]any{
-		"hookEventName":      "Stop",
-		"continuationActive": false,
-		"terminationReason":  "NO_TOOL_CALL",
-		"transcriptPath":     reviewedTranscript,
-	})
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through after Stop hook already fired in current turn, got %s (err=%v)", string(out), err)
-	}
-
-	// 9. Read-only code/image inspection turn with no durable decision/preference signal skips Stop review.
+	// 8. Read-only code/image inspection turn with no durable decision/preference signal skips digestion.
 	readOnlyTranscript := filepath.Join(t.TempDir(), "readonly.jsonl")
 	_ = os.WriteFile(readOnlyTranscript, []byte(
 		`{"type":"USER_INPUT","content":"帮我看看这张主板接线图和 worker 入口是不是单进程"}`+"\n"+
@@ -280,45 +255,8 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 		"terminationReason":  "NO_TOOL_CALL",
 		"transcriptPath":     readOnlyTranscript,
 	})
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected pass-through on read-only inspection turn without durable signal, got %s (err=%v)", string(out), err)
-	}
-
-	// 10. Multi-turn cooldown after an unwritten Stop review suppresses subsequent low-signal edit turns,
-	// while an explicit decision or deployment command still triggers review.
-	cooldownTranscript := filepath.Join(t.TempDir(), "cooldown.jsonl")
-	_ = os.WriteFile(cooldownTranscript, []byte(
-		`{"type":"USER_INPUT","content":"先把按钮圆角改成 8px"}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/ui.css"}}]}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"已经把按钮圆角改成 8px。"}`+"\n"+
-			string(sysLine)+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"样式微调已完成。"}`+"\n"+
-			`{"type":"USER_INPUT","content":"再把字号调成 14px"}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/ui.css"}}]}`+"\n"+
-			`{"type":"PLANNER_RESPONSE","content":"已经把字号调成 14px。"}`+"\n",
-	), 0o644)
-	payload, _ = json.Marshal(map[string]any{
-		"hookEventName":      "Stop",
-		"continuationActive": false,
-		"terminationReason":  "NO_TOOL_CALL",
-		"transcriptPath":     cooldownTranscript,
-	})
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil || strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected cooldown to skip low-signal consecutive edit turn, got %s (err=%v)", string(out), err)
-	}
-
-	// Appending an explicit decision breaks through cooldown.
-	f, _ := os.OpenFile(cooldownTranscript, os.O_APPEND|os.O_WRONLY, 0o644)
-	_, _ = f.WriteString(
-		`{"type":"USER_INPUT","content":"我们决定设计系统统一采用 8px 圆角规范，不再使用胶囊按钮。"}` + "\n" +
-			`{"type":"PLANNER_RESPONSE","content":"明白，已按新的 8px 圆角规范收敛组件样式。"}` + "\n",
-	)
-	_ = f.Close()
-	out, err = HandleStop(payload, DialectAuto, true)
-	if err != nil || !strings.Contains(string(out), `"decision":"continue"`) {
-		t.Fatalf("expected explicit decision to trigger Stop review even during cooldown, got %s (err=%v)", string(out), err)
+	if cand, ok := InspectStopTurn(payload, DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip on read-only inspection turn without durable signal, got %+v", cand)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bootun/world-cli/internal/client"
 	"github.com/bootun/world-cli/internal/config"
+	"github.com/bootun/world-cli/internal/hooks"
 	"github.com/bootun/world-cli/internal/version"
 )
 
@@ -24,17 +25,18 @@ const (
 )
 
 type App struct {
-	store       *config.Store
-	stdin       io.Reader
-	stdout      io.Writer
-	stderr      io.Writer
-	newClient   func(endpoint, apiKey string) *client.Client
-	openBrowser browserOpener
-	onAuthReady func(authURL, callbackURL, state string)
-	homeDir     func() (string, error)
-	workDir     func() (string, error)
-	execPath    func() (string, error)
-	lookPath    func(string) (string, error)
+	store         *config.Store
+	stdin         io.Reader
+	stdout        io.Writer
+	stderr        io.Writer
+	newClient     func(endpoint, apiKey string) *client.Client
+	openBrowser   browserOpener
+	onAuthReady   func(authURL, callbackURL, state string)
+	homeDir       func() (string, error)
+	workDir       func() (string, error)
+	execPath      func() (string, error)
+	lookPath      func(string) (string, error)
+	spawnDetached func(bin string, args []string) error
 }
 
 func New(store *config.Store, stdin io.Reader, stdout, stderr io.Writer) *App {
@@ -46,11 +48,12 @@ func New(store *config.Store, stdin io.Reader, stdout, stderr io.Writer) *App {
 		newClient: func(endpoint, apiKey string) *client.Client {
 			return client.New(endpoint, apiKey, client.WithCLIVersion(version.Version))
 		},
-		openBrowser: defaultBrowserOpener,
-		homeDir:     os.UserHomeDir,
-		workDir:     os.Getwd,
-		execPath:    os.Executable,
-		lookPath:    exec.LookPath,
+		openBrowser:   defaultBrowserOpener,
+		homeDir:       os.UserHomeDir,
+		workDir:       os.Getwd,
+		execPath:      os.Executable,
+		lookPath:      exec.LookPath,
+		spawnDetached: hooks.SpawnDetached,
 	}
 }
 
@@ -116,7 +119,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "entity":
 		return a.runEntity(ctx, subArgs, defaults)
 	case "hook":
-		return a.runHook(subArgs, defaults)
+		return a.runHook(ctx, subArgs, defaults)
 	default:
 		fmt.Fprintf(a.stderr, "unknown command %q\n\n", cmd)
 		a.printRootUsage(a.stderr)
@@ -221,6 +224,7 @@ Commands:
   forget <event_id>       Retract a mistaken memory and roll back its derived state
   fix <event_id> "<text>" Replace a mistaken memory with corrected text
   entity get <id>         Fetch one entity and its components
+  entity merge <src> <dst> Merge a duplicate entity into a target primary entity
   auth <subcommand>       Manage login credentials (login, status, logout)
   config <subcommand>     Manage local configuration (list, get, set)
   hook <subcommand>       Install and manage AI harness lifecycle hooks
@@ -269,5 +273,6 @@ Subcommands:
 func (a *App) printEntityUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   world entity get <entity_id> [--as-of <time>] [--json]
+  world entity merge <source_entity_id> <target_entity_id> [--reason "<text>"] [--json]
 `)
 }

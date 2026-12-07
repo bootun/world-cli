@@ -3,13 +3,18 @@ package hooks
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -37,10 +42,19 @@ const (
 		"1) Run `world recall \"<specific topic, person, host, or project>\" --max-entities 5 --max-events 8 --json` FIRST only when cross-session memory could supply context absent from local files: prior session references (\"之前/上次\"), external servers/domains/hardware/accounts, cross-project architecture decisions, or user preferences. SKIP `world recall` for self-contained single-repo code reading, local UI styling, build/test log debugging, or generic technical Q&A. " +
 		"2) Before finishing any turn where durable preferences, settled decisions, completed deployments/milestones, state changes, ownership updates, factual corrections, or root-cause conclusions emerge, record them quietly with `world remember \"<self-contained statement>\" --source agent --json` (never store secrets, unsettled drafts, or ephemeral chitchat)."
 
-	StopReviewPrompt = "Before finishing this turn, briefly review what happened in this turn: did any durable preference, noteworthy event, state change, decision, commitment, relationship/ownership update, factual correction, or settled conclusion emerge that has not yet been saved? " +
-		"If YES: quietly run `world remember \"<self-contained statement>\" --source agent --json` (one call per independent fact/event, preserving original relative time phrases, never storing secrets). " +
-		"If NO (pure chitchat, ephemeral instruction, unsettled draft, or already recorded): do nothing and finish immediately without mentioning this check."
+	maxDigestUserBytes      = 4096
+	maxDigestAssistantBytes = 6144
+	maxDigestToolBytes      = 1024
 )
+
+type TurnDigestCandidate struct {
+	CursorScope   string `json:"cursorScope,omitempty"`
+	TurnDigestKey string `json:"turnDigestKey"`
+	UserText      string `json:"userText,omitempty"`
+	AssistantText string `json:"assistantText,omitempty"`
+	ToolSummary   string `json:"toolSummary,omitempty"`
+	OccurredAtMs  int64  `json:"occurredAtMs,omitempty"`
+}
 
 var allTargets = []string{TargetAntigravity, TargetClaude, TargetCodex}
 
@@ -679,19 +693,27 @@ func HandleSessionStart(rawStdin []byte, dialectOverride string, authenticated b
 	return marshalCompactJSON(resp)
 }
 
-func HandleStop(rawStdin []byte, dialectOverride string, authenticated bool) ([]byte, error) {
+// HandleStop always returns a zero-blocking empty response so the main coding
+// session never pays an extra forced LLM turn; eligible turns are extracted via
+// InspectStopTurn and digested asynchronously in a detached background process.
+func HandleStop(_ []byte, _ string, _ bool) ([]byte, error) {
+	return []byte("{}\n"), nil
+}
+
+// InspectStopTurn inspects the Stop hook payload and optional transcript to
+// determine whether the completed turn warrants background memory digestion.
+func InspectStopTurn(rawStdin []byte, dialectOverride string, authenticated bool) (*TurnDigestCandidate, bool) {
+	if !authenticated {
+		return nil, false
+	}
 	payload := parsePayload(rawStdin)
 	dialect := DetectDialect(payload, dialectOverride)
-	if !authenticated {
-		return []byte("{}\n"), nil
-	}
-
 	if boolField(payload, "continuationActive", "continuation_active", "stop_hook_active", "stopHookActive") {
-		return []byte("{}\n"), nil
+		return nil, false
 	}
 	if dialect == DialectAntigravity {
 		if reason, _ := payload["terminationReason"].(string); reason != "" && reason != "NO_TOOL_CALL" {
-			return []byte("{}\n"), nil
+			return nil, false
 		}
 	}
 
@@ -701,22 +723,127 @@ func HandleStop(rawStdin []byte, dialectOverride string, authenticated bool) ([]
 
 	summary := inspectTurn(transcriptPath, lastUser, lastAssistant)
 	if summary.AlreadyRemembered || summary.TrivialChitchat || summary.SkipLowSignal {
-		return []byte("{}\n"), nil
+		return nil, false
+	}
+	userText := ScrubSecrets(truncateUTF8(strings.TrimSpace(summary.UserText), maxDigestUserBytes))
+	assistantText := ScrubSecrets(truncateUTF8(strings.TrimSpace(summary.AssistantText), maxDigestAssistantBytes))
+	toolSummary := ScrubSecrets(truncateUTF8(strings.TrimSpace(summary.ToolSummary), maxDigestToolBytes))
+	if userText == "" && assistantText == "" {
+		return nil, false
 	}
 
-	var resp any
-	if dialect == DialectAntigravity {
-		resp = map[string]any{
-			"decision": "continue",
-			"reason":   StopReviewPrompt,
-		}
-	} else {
-		resp = map[string]any{
-			"decision": "block",
-			"reason":   StopReviewPrompt,
+	cursorScope := strings.TrimSpace(transcriptPath)
+	if cursorScope == "" {
+		if convID := firstString(payload, "conversationId", "session_id", "conversation_id"); convID != "" {
+			cursorScope = "session:" + convID
 		}
 	}
-	return marshalCompactJSON(resp)
+	digestKey := sha256Hex(cursorScope + "\x00" + strconv.Itoa(summary.TurnIndex) + "\x00" + userText + "\x00" + assistantText)
+	return &TurnDigestCandidate{
+		CursorScope:   cursorScope,
+		TurnDigestKey: digestKey,
+		UserText:      userText,
+		AssistantText: assistantText,
+		ToolSummary:   toolSummary,
+		OccurredAtMs:  time.Now().UnixMilli(),
+	}, true
+}
+
+// ClaimAndStageTurn deduplicates a turn against the local transcript cursor and
+// stages a 0600 payload file for the detached `world hook digest-turn` worker.
+func ClaimAndStageTurn(cacheRoot string, cand *TurnDigestCandidate) (string, bool, error) {
+	if cand == nil || cand.TurnDigestKey == "" {
+		return "", false, nil
+	}
+	cursorDir := filepath.Join(cacheRoot, "hook-cursors")
+	spoolDir := filepath.Join(cacheRoot, "hook-spool")
+	if err := os.MkdirAll(cursorDir, 0o700); err != nil {
+		return "", false, err
+	}
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		return "", false, err
+	}
+
+	if cand.CursorScope != "" {
+		cursorPath := filepath.Join(cursorDir, sha256Hex(cand.CursorScope)[:32]+".cursor")
+		if prev, err := os.ReadFile(cursorPath); err == nil && strings.TrimSpace(string(prev)) == cand.TurnDigestKey {
+			return "", false, nil
+		}
+		tmpCursor := cursorPath + ".tmp"
+		if err := os.WriteFile(tmpCursor, []byte(cand.TurnDigestKey+"\n"), 0o600); err == nil {
+			_ = os.Rename(tmpCursor, cursorPath)
+		}
+	}
+
+	pruneStaleSpoolFiles(spoolDir, 24*time.Hour)
+
+	data, err := json.Marshal(cand)
+	if err != nil {
+		return "", false, err
+	}
+	keyPrefix := cand.TurnDigestKey
+	if len(keyPrefix) > 24 {
+		keyPrefix = keyPrefix[:24]
+	}
+	spoolPath := filepath.Join(spoolDir, "turn-"+keyPrefix+".json")
+	if err := os.WriteFile(spoolPath, data, 0o600); err != nil {
+		return "", false, err
+	}
+	return spoolPath, true, nil
+}
+
+func pruneStaleSpoolFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+var (
+	reWMKey      = regexp.MustCompile(`\bwm_k_[A-Za-z0-9_-]{8,}\b`)
+	reSKKey      = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`)
+	reGHToken    = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`)
+	reAWSKey     = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	reBearer     = regexp.MustCompile(`(?i)\b(authorization\s*:\s*bearer|bearer)\s+[A-Za-z0-9._~+/-]{16,}`)
+	reEnvSecrets = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)\s*=\s*)([^\s"']+)`)
+)
+
+func ScrubSecrets(text string) string {
+	if text == "" {
+		return ""
+	}
+	text = reWMKey.ReplaceAllString(text, "[REDACTED_WM_KEY]")
+	text = reSKKey.ReplaceAllString(text, "[REDACTED_SK_KEY]")
+	text = reGHToken.ReplaceAllString(text, "[REDACTED_GH_TOKEN]")
+	text = reAWSKey.ReplaceAllString(text, "[REDACTED_AWS_KEY]")
+	text = reBearer.ReplaceAllString(text, "$1 [REDACTED_TOKEN]")
+	text = reEnvSecrets.ReplaceAllString(text, "${1}[REDACTED]")
+	return text
 }
 
 func marshalCompactJSON(v any) ([]byte, error) {
@@ -751,9 +878,11 @@ type turnSummary struct {
 	AlreadyRemembered bool
 	TrivialChitchat   bool
 	SkipLowSignal     bool
+	TurnIndex         int
+	UserText          string
+	AssistantText     string
+	ToolSummary       string
 }
-
-const stopUnwrittenCooldownTurns = 3
 
 func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 	var (
@@ -763,18 +892,18 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 		alreadyRemembered bool
 		userText          = strings.TrimSpace(lastUser)
 		assistantText     = strings.TrimSpace(lastAssistant)
-		parsedTranscript  bool
-		inCooldown        bool
+		toolNotes         []string
+		turnIndex         int
 	)
 
 	if strings.TrimSpace(transcriptPath) != "" {
 		if all, lastUserIdx, ok := readTranscriptHistory(transcriptPath); ok && len(all) > 0 {
-			parsedTranscript = true
 			current := all
 			if lastUserIdx >= 0 {
+				turnIndex = lastUserIdx
 				current = all[lastUserIdx:]
-				inCooldown = hasRecentUnwrittenStop(all[:lastUserIdx], stopUnwrittenCooldownTurns)
 			}
+			assistantText = ""
 			for _, e := range current {
 				if e.IsUser && e.Text != "" {
 					userText = e.Text
@@ -795,8 +924,13 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 				if e.HasDeployOrCommit {
 					hasDeployOrCommit = true
 				}
-				if e.CalledWorldRemember || e.StopHookFired {
+				if e.CalledWorldRemember {
 					alreadyRemembered = true
+				}
+				for _, note := range e.ToolNotes {
+					if !slices.Contains(toolNotes, note) {
+						toolNotes = append(toolNotes, note)
+					}
 				}
 			}
 		}
@@ -805,9 +939,8 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 	if alreadyRemembered {
 		return turnSummary{AlreadyRemembered: true}
 	}
-	// If we neither parsed a transcript nor received any text fields, keep conservative review.
-	if !parsedTranscript && userText == "" && assistantText == "" {
-		return turnSummary{}
+	if userText == "" && assistantText == "" {
+		return turnSummary{SkipLowSignal: true}
 	}
 	if !hasToolCall && isTrivialTurnText(userText, assistantText) {
 		return turnSummary{TrivialChitchat: true}
@@ -816,24 +949,27 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 	explicitSignal := hasExplicitMemorySignal(userText, assistantText)
 	durableSignal := explicitSignal || hasDurableMemorySignal(userText, assistantText)
 
+	out := turnSummary{
+		TurnIndex:     turnIndex,
+		UserText:      userText,
+		AssistantText: assistantText,
+		ToolSummary:   strings.Join(toolNotes, "; "),
+	}
 	if hasDeployOrCommit || explicitSignal {
-		return turnSummary{}
+		return out
 	}
-	if inCooldown {
-		return turnSummary{SkipLowSignal: true}
-	}
-	// Do not interrupt mid-dialogue clarifying questions when the user hasn't stated a durable decision yet.
+	// Do not digest mid-dialogue clarifying questions when the user hasn't stated a durable decision yet.
 	if endsWithQuestion(assistantText) && !hasDurableMemorySignal(userText, "") {
 		return turnSummary{SkipLowSignal: true}
 	}
 	if durableSignal {
-		return turnSummary{}
+		return out
 	}
-	// Pure Q&A, read-only code/image/log inspection, or routine test runs with no durable signal skip review.
+	// Pure Q&A, read-only code/image/log inspection, or routine test runs with no durable signal skip digestion.
 	if !hasNonReadOnly {
 		return turnSummary{SkipLowSignal: true}
 	}
-	return turnSummary{}
+	return out
 }
 
 type transcriptEntry struct {
@@ -843,32 +979,7 @@ type transcriptEntry struct {
 	HasNonReadOnlyTool  bool
 	HasDeployOrCommit   bool
 	CalledWorldRemember bool
-	StopHookFired       bool
-}
-
-func hasRecentUnwrittenStop(prior []transcriptEntry, windowTurns int) bool {
-	if len(prior) == 0 || windowTurns <= 0 {
-		return false
-	}
-	userTurnsSeen := 0
-	sawRememberSince := false
-	for i := len(prior) - 1; i >= 0; i-- {
-		e := prior[i]
-		if e.CalledWorldRemember {
-			sawRememberSince = true
-			return false
-		}
-		if e.StopHookFired && !sawRememberSince {
-			return true
-		}
-		if e.IsUser {
-			userTurnsSeen++
-			if userTurnsSeen >= windowTurns {
-				break
-			}
-		}
-	}
-	return false
+	ToolNotes           []string
 }
 
 func readTranscriptHistory(path string) ([]transcriptEntry, int, bool) {
@@ -916,16 +1027,8 @@ func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
 		switch typ {
 		case "USER_INPUT":
 			text, _ := obj["content"].(string)
-			trimmed := strings.TrimSpace(text)
-			if containsStopReviewPrompt(trimmed) {
-				return transcriptEntry{StopHookFired: true}, true
-			}
-			return transcriptEntry{IsUser: true, Text: trimmed}, true
+			return transcriptEntry{IsUser: true, Text: strings.TrimSpace(text)}, true
 		case "SYSTEM_MESSAGE":
-			text, _ := obj["content"].(string)
-			if containsStopReviewPrompt(text) {
-				return transcriptEntry{StopHookFired: true}, true
-			}
 			return transcriptEntry{}, false
 		case "PLANNER_RESPONSE":
 			text, _ := obj["content"].(string)
@@ -988,11 +1091,6 @@ func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
 		}
 		entry.Text = strings.Join(parts, "\n")
 	}
-	if (role == "user" || role == "system") && containsStopReviewPrompt(entry.Text) {
-		entry.IsUser = false
-		entry.StopHookFired = true
-		entry.Text = ""
-	}
 	return entry, true
 }
 
@@ -1018,12 +1116,16 @@ func classifyToolCallMap(entry *transcriptEntry, raw any) {
 			if isDeployOrCommitCommand(cmd) {
 				entry.HasDeployOrCommit = true
 				entry.HasNonReadOnlyTool = true
+				entry.ToolNotes = append(entry.ToolNotes, truncateUTF8(cmd, 180))
 				return
 			}
 			if isReadOnlyShellCommand(cmd) {
 				return
 			}
+			entry.ToolNotes = append(entry.ToolNotes, truncateUTF8(cmd, 180))
 		}
+	} else if name != "" {
+		entry.ToolNotes = append(entry.ToolNotes, name)
 	}
 	entry.HasNonReadOnlyTool = true
 }
@@ -1085,7 +1187,7 @@ func isDeployOrCommitCommand(cmd string) bool {
 }
 
 var readOnlyCommandPrefixes = []string{
-	"world recall", "world entity", "world auth status", "world config get", "world config list", "world hook status", "world version",
+	"world recall", "world entity get", "world auth status", "world config get", "world config list", "world hook status", "world version",
 	"git status", "git diff", "git log", "git show", "git branch", "git rev-parse", "git remote",
 	"ls", "find ", "fd ", "rg ", "grep ", "cat ", "head ", "tail ", "wc ", "stat ", "file ", "which ", "pwd", "echo ", "true",
 	"dig ", "ping ", "ps ", "lsof ", "tailscale status", "uname", "whoami", "date", "env",
@@ -1133,7 +1235,7 @@ func isReadOnlyShellCommand(cmd string) bool {
 
 func containsWorldMemoryWrite(s string) bool {
 	lower := strings.ToLower(s)
-	for _, verb := range []string{"remember", "forget", "retract", "fix", "supersede"} {
+	for _, verb := range []string{"remember", "forget", "retract", "fix", "supersede", "entity merge"} {
 		if strings.Contains(lower, "world "+verb) ||
 			strings.Contains(lower, "world\" "+verb) ||
 			strings.Contains(lower, "world.exe "+verb) ||
@@ -1142,11 +1244,6 @@ func containsWorldMemoryWrite(s string) bool {
 		}
 	}
 	return false
-}
-
-func containsStopReviewPrompt(s string) bool {
-	return strings.Contains(s, "Before finishing this turn, briefly review what happened in this turn:") ||
-		strings.Contains(s, "Stop hook blocked termination:")
 }
 
 var explicitMemoryCues = []string{

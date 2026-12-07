@@ -1,14 +1,20 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/bootun/world-cli/internal/client"
 	"github.com/bootun/world-cli/internal/hooks"
 )
 
-func (a *App) runHook(args []string, defaults commonFlags) int {
+func (a *App) runHook(ctx context.Context, args []string, defaults commonFlags) int {
 	if len(args) == 0 || isHelp(args[0]) {
 		a.printHookUsage(a.stdout)
 		if len(args) == 0 {
@@ -28,6 +34,8 @@ func (a *App) runHook(args []string, defaults commonFlags) int {
 		return a.runHookEvent("session-start", args[1:], defaults)
 	case "stop":
 		return a.runHookEvent("stop", args[1:], defaults)
+	case "digest-turn":
+		return a.runHookDigestTurn(ctx, args[1:], defaults)
 	default:
 		fmt.Fprintf(a.stderr, "unknown hook subcommand %q\n\n", args[0])
 		a.printHookUsage(a.stderr)
@@ -45,6 +53,16 @@ func (a *App) resolveHookDirs() (string, string, error) {
 		return "", "", fmt.Errorf("resolve working directory: %w", err)
 	}
 	return home, work, nil
+}
+
+func (a *App) hookCacheDir() string {
+	if home, err := a.homeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".cache", "world")
+	}
+	if dir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return filepath.Join(dir, "world")
+	}
+	return filepath.Join(os.TempDir(), "world-cache")
 }
 
 func (a *App) runHookInstall(args []string, defaults commonFlags) int {
@@ -255,6 +273,9 @@ func (a *App) runHookEvent(event string, args []string, defaults commonFlags) in
 	case "session-start":
 		out, err = hooks.HandleSessionStart(raw, dialect, authenticated)
 	case "stop":
+		if cand, ok := hooks.InspectStopTurn(raw, dialect, authenticated); ok {
+			a.dispatchDetachedTurnDigest(cand, common)
+		}
 		out, err = hooks.HandleStop(raw, dialect, authenticated)
 	default:
 		out = []byte("{}\n")
@@ -267,6 +288,106 @@ func (a *App) runHookEvent(event string, args []string, defaults commonFlags) in
 	return exitOK
 }
 
+func (a *App) dispatchDetachedTurnDigest(cand *hooks.TurnDigestCandidate, common commonFlags) {
+	if cand == nil || a.spawnDetached == nil {
+		return
+	}
+	spoolPath, claimed, err := hooks.ClaimAndStageTurn(a.hookCacheDir(), cand)
+	if err != nil || !claimed || spoolPath == "" {
+		return
+	}
+	bin := hooks.ResolveCommandBin("", a.execPath, a.lookPath)
+	workerArgs := []string{"hook", "digest-turn", "--payload-file", spoolPath}
+	if common.profile != "" {
+		workerArgs = append(workerArgs, "--profile", common.profile)
+	}
+	if common.endpoint != "" {
+		workerArgs = append(workerArgs, "--endpoint", common.endpoint)
+	}
+	if err := a.spawnDetached(bin, workerArgs); err != nil {
+		_ = os.Remove(spoolPath)
+	}
+}
+
+func (a *App) runHookDigestTurn(ctx context.Context, args []string, defaults commonFlags) int {
+	fs := newFlagSet("hook digest-turn", a.stderr)
+	var common commonFlags
+	registerCommonFlags(fs, &common, defaults)
+	var payloadFile string
+	fs.StringVar(&payloadFile, "payload-file", "", "path to staged turn digest JSON payload")
+
+	valueFlags := commonValueFlags()
+	valueFlags["payload-file"] = true
+	if err := fs.Parse(reorderArgs(args, valueFlags)); err != nil {
+		return exitOK
+	}
+
+	var raw []byte
+	if strings.TrimSpace(payloadFile) != "" {
+		data, err := os.ReadFile(payloadFile)
+		_ = os.Remove(payloadFile)
+		if err != nil {
+			return exitOK
+		}
+		raw = data
+	} else {
+		raw, _ = io.ReadAll(a.stdin)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return exitOK
+	}
+
+	var cand hooks.TurnDigestCandidate
+	if err := json.Unmarshal(raw, &cand); err != nil {
+		return exitOK
+	}
+	cand.UserText = hooks.ScrubSecrets(strings.TrimSpace(cand.UserText))
+	cand.AssistantText = hooks.ScrubSecrets(strings.TrimSpace(cand.AssistantText))
+	cand.ToolSummary = hooks.ScrubSecrets(strings.TrimSpace(cand.ToolSummary))
+	if cand.UserText == "" && cand.AssistantText == "" {
+		return exitOK
+	}
+
+	res, err := a.store.Resolve(common.profile, common.endpoint, common.apiKey)
+	if err != nil || strings.TrimSpace(res.APIKey) == "" {
+		return exitOK
+	}
+	tz, err := ResolveTimezone("", res.Timezone)
+	if err != nil {
+		tz = "UTC"
+	}
+
+	var occPtr *client.Int64
+	if cand.OccurredAtMs > 0 {
+		occ := client.Int64(cand.OccurredAtMs)
+		occPtr = &occ
+	}
+	idemKey := ""
+	if len(cand.TurnDigestKey) >= 32 {
+		idemKey = "hook-" + cand.TurnDigestKey[:32]
+	} else if cand.TurnDigestKey != "" {
+		idemKey = "hook-" + cand.TurnDigestKey
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	c := a.newClient(res.Endpoint, res.APIKey)
+	out, err := c.DigestTurn(reqCtx, client.DigestTurnRequest{
+		UserText:       cand.UserText,
+		AssistantText:  cand.AssistantText,
+		ToolSummary:    cand.ToolSummary,
+		OccurredAtMs:   occPtr,
+		Source:         "hook",
+		Timezone:       tz,
+		IdempotencyKey: idemKey,
+	})
+	if err == nil && common.jsonOut {
+		_ = writeJSONMode(a.stdout, out, common.pretty)
+	}
+	return exitOK
+}
+
 func (a *App) printHookUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   world hook <subcommand> [flags]
@@ -276,7 +397,8 @@ Subcommands:
   uninstall      Remove World Machine hooks from AI harness configurations
   status         Show hook installation status across supported AI harnesses
   session-start  Handle SessionStart hook callback (invoked by AI harness via stdin/stdout)
-  stop           Handle Stop hook callback (invoked by AI harness via stdin/stdout)
+  stop           Handle Stop hook callback (zero-blocking async turn memory digestion)
+  digest-turn    Background worker invoked automatically by 'world hook stop'
 
 Examples:
   world hook install

@@ -222,6 +222,10 @@ func TestAllRequestsIncludeCLIVersionHeaders(t *testing.T) {
 			_, _ = w.Write([]byte(`{"eventId":"evt_1","status":"retracted","deduplicated":false}`))
 		case "/v1/memories/evt_1:supersede":
 			_, _ = w.Write([]byte(`{"oldEventId":"evt_1","newEventId":"evt_2","deduplicated":false}`))
+		case "/v1/entities/ent_1:merge":
+			_, _ = w.Write([]byte(`{"targetEntityId":"ent_1","sourceEntityId":"ent_2","mergeTxId":"11","deduplicated":false}`))
+		case "/v1/memories:digest":
+			_, _ = w.Write([]byte(`{"eventIds":["evt_3"],"skipped":false}`))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -251,9 +255,15 @@ func TestAllRequestsIncludeCLIVersionHeaders(t *testing.T) {
 	if _, err := c.SupersedeMemory(ctx, SupersedeMemoryRequest{EventID: "evt_1", Text: "fixed"}); err != nil {
 		t.Fatalf("SupersedeMemory: %v", err)
 	}
+	if _, err := c.MergeEntities(ctx, MergeEntitiesRequest{TargetEntityID: "ent_1", SourceEntityID: "ent_2", Reason: "dup"}); err != nil {
+		t.Fatalf("MergeEntities: %v", err)
+	}
+	if _, err := c.DigestTurn(ctx, DigestTurnRequest{UserText: "u", AssistantText: "a"}); err != nil {
+		t.Fatalf("DigestTurn: %v", err)
+	}
 
-	if len(seen) != 7 {
-		t.Fatalf("expected 7 requests, got %d", len(seen))
+	if len(seen) != 9 {
+		t.Fatalf("expected 9 requests, got %d", len(seen))
 	}
 	wantUA := "world-cli/" + version.Version
 	for _, req := range seen {

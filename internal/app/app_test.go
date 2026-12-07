@@ -65,6 +65,8 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 			_, _ = w.Write([]byte(`{"entities":[{"entityId":"ent_1","canonicalName":"Atlas","entityType":"Project","totalComponents":6,"omittedComponents":5,"components":{"Decision/dec:1":{"componentType":"Decision","schemaVersion":"wm.r1","payload":{"topic":"codename","decision":"Atlas"},"validFromMs":"1731920000000","validToMs":"0","confidence":1,"epistemicStatus":"stated_claim"}}}],"memories":[{"eventId":"evt_001","occurredAtMs":"1731920000000","summary":"Project Atlas"}],"budget":{"omittedComponents":5}}`))
 		case "/v1/entities/ent_1":
 			_, _ = w.Write([]byte(`{"entity":{"entityId":"ent_1","canonicalName":"Atlas","entityType":"Project"}}`))
+		case "/v1/entities/ent_1:merge":
+			_, _ = w.Write([]byte(`{"targetEntityId":"ent_1","sourceEntityId":"ent_dup","mergeTxId":"88","deduplicated":false}`))
 		case "/v1/memories/evt_001:retract":
 			_, _ = w.Write([]byte(`{"eventId":"evt_001","status":"retracted","deduplicated":false}`))
 		case "/v1/memories/evt_001:supersede":
@@ -149,6 +151,15 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"entityId":"ent_1"`) {
 		t.Fatalf("unexpected entity output: %s", out.String())
+	}
+
+	out.Reset()
+	code = a.Run(context.Background(), []string{"entity", "merge", "ent_dup", "ent_1", "--reason", "dedup", "--json"})
+	if code != exitOK {
+		t.Fatalf("entity merge failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"targetEntityId":"ent_1"`) || !strings.Contains(out.String(), `"mergeTxId":"88"`) {
+		t.Fatalf("unexpected entity merge output: %s", out.String())
 	}
 
 	out.Reset()

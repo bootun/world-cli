@@ -48,9 +48,10 @@ world remember "<self-contained statement>" --source agent --json
 - **One distinct fact/event per call**; keep all searchable names in the text (`--meta k=v` is not indexed).
 - **Never record** chitchat, one-off instructions, unsettled brainstorming, raw logs, same-session duplicates, or **secrets/API keys** (never read or print `~/.config/world/config.json`).
 
-## Step 3: Retract or Fix Mistaken Memories (`world forget` / `world fix`)
+## Step 3: Retract, Fix, or Merge (`world forget` / `world fix` / `world entity merge`)
 
 - Real-world state changed → use `world remember` (preserves true history).
 - Mistaken/hallucinated/test record → `world forget <event_id> --reason "mistaken record" --json` (add `--redact` only if asked to scrub text).
 - Partially wrong record → `world fix <event_id> "<corrected self-contained statement>" --json`.
+- Duplicate entities representing the same real-world object → `world entity merge <source_entity_id> <target_entity_id> --reason "duplicate entity" --json` (transfers components, edges, and aliases onto `<target_entity_id>`).
 - Full flags, exit codes, and hook commands: [references/cli-reference.md](references/cli-reference.md).

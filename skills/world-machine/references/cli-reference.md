@@ -40,13 +40,16 @@
   - Response JSON: `{"oldEventId":"...","newEventId":"...","deduplicated":false}`.
 - `world entity get <entity_id> [--as-of <time>] [--timezone <iana>] [--json]`
   - Response JSON: `{"entity":{...}}`.
+- `world entity merge <source_entity_id> <target_entity_id> [--reason "<text>"] [--idempotency-key <key>] [--json]`
+  - Folds duplicate `<source_entity_id>` into primary `<target_entity_id>`, transferring components (chronologically resolving conflicts), redirecting edges, and unioning aliases.
+  - Response JSON: `{"targetEntityId":"...","sourceEntityId":"...","mergeTxId":"...","deduplicated":false}`.
 
 ### AI Harness lifecycle hooks
 
-- `world hook install [--target auto|all|antigravity|claude|codex] [--scope user|project] [--command <bin>] [--json]` — Register `SessionStart` (recall-first reminder) and `Stop` (end-of-turn memory review) hooks into local AI harness configs without overwriting unrelated settings.
+- `world hook install [--target auto|all|antigravity|claude|codex] [--scope user|project] [--command <bin>] [--json]` — Register `SessionStart` (selective recall reminder) and `Stop` (zero-blocking async background turn digestion) hooks into local AI harness configs without overwriting unrelated settings.
 - `world hook status [--target ...] [--scope user|project] [--json]` — Show hook installation status across supported harnesses.
 - `world hook uninstall [--target ...] [--scope user|project] [--json]` — Remove World Machine hooks cleanly.
-- `world hook session-start` / `world hook stop` — Runtime callback subcommands invoked automatically by the AI harness over stdin/stdout (auto-detects Antigravity vs. Claude Code/Codex JSON dialects).
+- `world hook session-start` / `world hook stop` — Runtime callback subcommands invoked automatically by the AI harness over stdin/stdout (`stop` deduplicates via local transcript cursors, dispatches a detached `world hook digest-turn` worker, and immediately returns `{}`).
 
 ## Environment variables
 

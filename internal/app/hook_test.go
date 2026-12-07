@@ -1,8 +1,11 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,11 +62,41 @@ func TestHookCLIEndToEnd(t *testing.T) {
 		t.Fatalf("expected empty JSON when unauthenticated, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
-	// Save API key, then verify authenticated session-start and stop callbacks.
+	// Save API key + mock digest server, then verify authenticated session-start
+	// and zero-blocking async stop -> digest-turn callback flow.
+	var seenDigest map[string]any
+	var seenDigestKey string
+	digestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/memories:digest" {
+			t.Fatalf("unexpected digest request %s %s", r.Method, r.URL.Path)
+		}
+		seenDigestKey = r.Header.Get("Idempotency-Key")
+		_ = json.NewDecoder(r.Body).Decode(&seenDigest)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"eventIds":["evt_digested_1"],"skipped":false}`))
+	}))
+	defer digestSrv.Close()
+
+	var spawned int
+	a.spawnDetached = func(bin string, workerArgs []string) error {
+		spawned++
+		if bin != "/Users/dev/.gvm/bin/world" {
+			t.Fatalf("expected resolved world binary, got %q", bin)
+		}
+		var workerOut, workerErr bytes.Buffer
+		worker := New(store, strings.NewReader(""), &workerOut, &workerErr)
+		worker.homeDir = a.homeDir
+		worker.workDir = a.workDir
+		if code := worker.Run(context.Background(), workerArgs); code != exitOK {
+			t.Fatalf("digest-turn worker failed (%d): %s", code, workerErr.String())
+		}
+		return nil
+	}
+
 	if err := store.Save(config.File{
 		ActiveProfile: "default",
 		Profiles: map[string]config.Profile{
-			"default": {APIKey: "wm_k_test_key"},
+			"default": {Endpoint: digestSrv.URL, APIKey: "wm_k_test_key"},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -79,18 +112,29 @@ func TestHookCLIEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected session-start output: %s", out.String())
 	}
 
+	stopPayload := `{"hook_event_name":"Stop","session_id":"s-1","stop_hook_active":false,"prompt":"我们决定把上线时间调整到下周三，并由张三负责最终验收。","last_assistant_message":"明白，已经记录上线时间调整和验收分工。"}`
 	out.Reset()
-	a.stdin = strings.NewReader(`{"hook_event_name":"Stop","stop_hook_active":false,"prompt":"我们决定把上线时间调整到下周三，并由张三负责最终验收。","last_assistant_message":"明白，已经记录上线时间调整和验收分工。"}`)
+	a.stdin = strings.NewReader(stopPayload)
 	code = a.Run(context.Background(), []string{"hook", "stop"})
 	if code != exitOK {
 		t.Fatalf("authenticated stop failed (%d): %s", code, errBuf.String())
 	}
-	var stopResp map[string]any
-	if err := json.Unmarshal(out.Bytes(), &stopResp); err != nil {
-		t.Fatalf("invalid stop JSON: %v (%s)", err, out.String())
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected zero-blocking {} response from hook stop, got %s", out.String())
 	}
-	if stopResp["decision"] != "block" {
-		t.Fatalf("expected block decision, got %v", stopResp)
+	if spawned != 1 || seenDigest == nil || !strings.HasPrefix(seenDigestKey, "hook-") {
+		t.Fatalf("expected 1 background digest-turn dispatch, got spawned=%d key=%q body=%v", spawned, seenDigestKey, seenDigest)
+	}
+	if !strings.Contains(seenDigest["userText"].(string), "下周三") || seenDigest["source"] != "hook" {
+		t.Fatalf("unexpected digest payload: %+v", seenDigest)
+	}
+
+	// Repeating the identical turn on the same session cursor deduplicates locally without spawning again.
+	out.Reset()
+	a.stdin = strings.NewReader(stopPayload)
+	code = a.Run(context.Background(), []string{"hook", "stop"})
+	if code != exitOK || strings.TrimSpace(out.String()) != "{}" || spawned != 1 {
+		t.Fatalf("expected duplicate turn to be skipped by cursor, got code=%d spawned=%d out=%s", code, spawned, out.String())
 	}
 
 	// Uninstall cleans up.
