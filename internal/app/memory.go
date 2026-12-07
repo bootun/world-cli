@@ -105,7 +105,7 @@ func (a *App) runRemember(ctx context.Context, args []string, defaults commonFla
 	}
 
 	if common.jsonOut || res.Output == "json" {
-		_ = writeJSON(a.stdout, out)
+		_ = writeJSONMode(a.stdout, out, common.pretty)
 		return exitOK
 	}
 	fmt.Fprint(a.stdout, "Recorded memory")
@@ -170,7 +170,7 @@ func (a *App) runForget(ctx context.Context, args []string, defaults commonFlags
 	}
 
 	if common.jsonOut || res.Output == "json" {
-		_ = writeJSON(a.stdout, out)
+		_ = writeJSONMode(a.stdout, out, common.pretty)
 		return exitOK
 	}
 	fmt.Fprintf(a.stdout, "Retracted memory (%s)", out.EventID)
@@ -269,7 +269,7 @@ func (a *App) runFix(ctx context.Context, args []string, defaults commonFlags) i
 	}
 
 	if common.jsonOut || res.Output == "json" {
-		_ = writeJSON(a.stdout, out)
+		_ = writeJSONMode(a.stdout, out, common.pretty)
 		return exitOK
 	}
 	fmt.Fprintf(a.stdout, "Superseded memory %s -> %s", out.OldEventID, out.NewEventID)
@@ -286,19 +286,22 @@ func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags
 	var tzFlag string
 	var maxEntities uint
 	var maxEvents uint
+	var maxComponents uint
 
 	fs := newFlagSet("world recall", a.stderr)
 	registerCommonFlags(fs, &common, defaults)
 	fs.StringVar(&asOf, "as-of", "", "query world state valid at this time (RFC3339, YYYY-MM-DD, or unix ms)")
 	fs.StringVar(&tzFlag, "timezone", "", "IANA timezone used for formatting/parsing dates")
-	fs.UintVar(&maxEntities, "max-entities", 0, "maximum number of entities to return")
-	fs.UintVar(&maxEvents, "max-events", 0, "maximum number of raw memories to return")
+	fs.UintVar(&maxEntities, "max-entities", 0, "maximum number of entities to return (0 disables entity recall)")
+	fs.UintVar(&maxEvents, "max-events", 0, "maximum number of raw memories to return (0 disables raw memory recall)")
+	fs.UintVar(&maxComponents, "max-components", 0, "maximum number of components per entity (0 omits entity components)")
 
 	vflags := commonValueFlags()
 	vflags["as-of"] = true
 	vflags["timezone"] = true
 	vflags["max-entities"] = true
 	vflags["max-events"] = true
+	vflags["max-components"] = true
 
 	if err := fs.Parse(reorderArgs(args, vflags)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -306,6 +309,11 @@ func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags
 		}
 		return exitUsage
 	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
 		return a.usageFail(errors.New("usage: world recall \"<query>\" [flags]"))
@@ -329,19 +337,32 @@ func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags
 		return a.usageFail(err)
 	}
 
-	c := a.newClient(res.Endpoint, res.APIKey)
-	out, err := c.Recall(ctx, client.RecallRequest{
+	req := client.RecallRequest{
 		Query:           query,
-		MaxEntities:     uint32(maxEntities),
-		MaxEvents:       uint32(maxEvents),
 		AsOfValidTimeMs: asOfMs,
-	})
+	}
+	if setFlags["max-entities"] {
+		req.MaxEntities = client.Uint32(uint32(maxEntities))
+	}
+	if setFlags["max-events"] {
+		req.MaxEvents = client.Uint32(uint32(maxEvents))
+	}
+	if setFlags["max-components"] {
+		req.MaxComponentsPerEntity = client.Uint32(uint32(maxComponents))
+	}
+
+	c := a.newClient(res.Endpoint, res.APIKey)
+	out, err := c.Recall(ctx, req)
 	if err != nil {
 		return a.fail(err)
 	}
 
 	if common.jsonOut || res.Output == "json" {
-		_ = writeJSON(a.stdout, out)
+		if common.pretty {
+			_ = writeJSONMode(a.stdout, out, true)
+		} else {
+			_ = writeJSONMode(a.stdout, compactRecallForAgent(out), false)
+		}
 		return exitOK
 	}
 	printRecall(a.stdout, out, tz)

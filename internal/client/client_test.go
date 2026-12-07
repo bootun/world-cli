@@ -68,6 +68,13 @@ func TestRecallAndGetEntityAndVerifyAuth(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/memories:recall":
 			q := r.URL.Query()
+			if q.Get("query") == "ZeroCheck" {
+				if q.Get("maxEntities") != "0" || q.Get("maxEvents") != "10" || q.Get("maxComponentsPerEntity") != "0" {
+					t.Fatalf("expected explicit zero query params, got: %v", q)
+				}
+				_, _ = w.Write([]byte(`{"entities":[],"memories":[{"eventId":"evt_zero","occurredAtMs":"1731920000000","summary":"Only memory"}],"budget":{"omittedEntities":2}}`))
+				return
+			}
 			if q.Get("query") != "Atlas" || q.Get("maxEntities") != "5" || q.Get("asOfValidTimeMs") != "1731920000000" {
 				t.Fatalf("unexpected recall query: %v", q)
 			}
@@ -92,12 +99,22 @@ func TestRecallAndGetEntityAndVerifyAuth(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "good")
-	rec, err := c.Recall(context.Background(), RecallRequest{Query: "Atlas", MaxEntities: 5, AsOfValidTimeMs: 1731920000000})
+	rec, err := c.Recall(context.Background(), RecallRequest{Query: "Atlas", MaxEntities: Uint32(5), AsOfValidTimeMs: 1731920000000})
 	if err != nil {
 		t.Fatalf("Recall: %v", err)
 	}
 	if len(rec.Entities) != 1 || rec.Entities[0].Components["status"].ValidFromMs != 1731920000000 {
 		t.Fatalf("unexpected recall response: %+v", rec)
+	}
+
+	zeroRec, err := c.Recall(context.Background(), RecallRequest{
+		Query:                  "ZeroCheck",
+		MaxEntities:            Uint32(0),
+		MaxEvents:              Uint32(10),
+		MaxComponentsPerEntity: Uint32(0),
+	})
+	if err != nil || len(zeroRec.Memories) != 1 || zeroRec.Budget == nil || zeroRec.Budget.OmittedEntities != 2 {
+		t.Fatalf("Recall with explicit 0 bounds failed: %+v err=%v", zeroRec, err)
 	}
 
 	ent, err := c.GetEntity(context.Background(), "ent_1", 1731920000000)

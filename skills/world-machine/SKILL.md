@@ -1,104 +1,56 @@
 ---
 name: world-machine
-description: Persistent cross-session memory via the `world` CLI across all domains and conversations. Load and use proactively without waiting to be asked—(1) recall relevant context, preferences, past choices, or point-in-time history (`--as-of`) BEFORE starting substantive work, and (2) remember durable facts, preferences, constraints, settled decisions, completed outcomes, status changes, relationships, or corrections before finishing, even if also written to local files.
+description: Persistent cross-session memory via the `world` CLI across all domains and conversations. Use selectively for cross-session recall (external hosts, prior decisions, user preferences, point-in-time `--as-of` history) and proactively to record durable facts, settled decisions, preferences, completed milestones, state changes, or factual corrections before finishing.
 ---
 
 # World Machine CLI (`world`)
 
-Use `world` as your external bitemporal memory store across all sessions and domains instead of scattering notes in local files or waiting for explicit "remember" / "recall" commands.
+Use `world` as your external bitemporal memory store across sessions. Do **not** run `world auth status` first—execute `world recall` or `world remember` directly and only prompt `world auth login` if exit code is `3`.
 
-Default lifecycle on every substantive task: **Recall first → Do the work → Remember before finishing**.
+## Step 1: Selective Recall (`world recall`)
 
-## Core operating principles
+Run `world recall` **before** starting work **only when cross-session memory can supply context absent from local files**:
+- References to prior conversations or decisions (`"之前"`, `"上次"`, `"那个服务器"`, `"按原来的方案"`).
+- External infrastructure, servers, IPs, domains, hardware specs, accounts, or environments not checked into the current repo.
+- Cross-project architecture/business background or user personal preferences/constraints.
+- Point-in-time historical queries (`--as-of "2026-01-15"`).
 
-1. **Recall before starting concrete work**: Before beginning any substantive task (planning, recommending, researching, troubleshooting, drafting, building, or continuing ongoing work), run a quick `world recall` first so existing preferences, constraints, prior decisions, people, and history inform your work from step one. Skip recall only for greetings or self-contained trivia.
-2. **Remember before finishing (quietly, without asking permission)**: Before sending your final answer after any non-trivial turn, pause and ask: *"If a fresh session starts tomorrow, what durable fact, preference, constraint, settled decision, completed outcome, status change, relationship, or correction here would save re-investigating or re-asking?"* If anything qualifies under the 5 high-value signals below, run `world remember` quietly before replying—even if the result was also saved to local files. Do **not** interrupt the workflow to ask *"Should I save this to World Machine?"*. Split independent conclusions into separate calls instead of collapsing everything into one vague sentence.
-3. **Call directly, handle auth on exit code `3`**: Do **not** run `world auth status` before every read or write. Execute `world recall` or `world remember` directly; only if a command fails with exit code `3` (unauthenticated), run `world auth status --json` and ask the user to sign in via `world auth login` (or `world auth login --no-browser` in SSH/headless sessions).
-
-## Core workflow
-
-### Step 1: Recall context before starting work (`world recall`)
-
-Run `world recall` **before** planning, recommending, executing substantive work, or asking the user to repeat background context whenever:
-- You are starting a concrete task where existing user preferences, constraints, prior choices, ongoing plans, or known entities could improve the result.
-- The user references a person, project, item, `"之前"`, `"上次"`, or prior decision not fully defined in the current session.
-- The user asks about current or historical status.
+**SKIP `world recall`** for self-contained single-repository code reading, local UI/CSS tweaks, build/test log debugging, or generic programming Q&A.
 
 ```sh
-world recall "<natural-language query>" --max-entities 8 --max-events 10 --json
+world recall "<specific topic, host, person, or project>" --max-entities 5 --max-events 8 --json
 ```
 
-Rules:
-- Always pass `--json` (and bound `--max-entities` / `--max-events` to keep context concise) so you inspect structured `entities` (`canonicalName`, `entityType`, `components` with `payload`, `confidence`, `epistemicStatus`, `validFromMs`, `validToMs`) alongside raw `memories`.
-- Pay attention to `epistemicStatus` (e.g., `observed_fact`, `stated_claim`, `inferred_belief`, `disputed_claim`) and `confidence` when presenting findings or taking high-stakes actions.
-- For **historical / point-in-time questions** ("what was X's status in Jan 2026?", "上个月的方案是什么"), pass `--as-of`:
+- Output is compact single-line JSON (`--pretty` for indented human inspection).
+- Pass `--max-entities 0` when you only want raw `memories`, or `--max-events 0` for `entities` only.
+- Each entity returns its top query-relevant components (`--max-components <n>`, default `5`). If `omittedComponents > 0` and you need the entity's full profile, drill down with:
+  ```sh
+  world entity get <entity_id> [--as-of "2026-01-15"] --json
+  ```
 
-```sh
-world recall "<query>" --as-of "2026-01-15" --json
-```
+## Step 2: Quietly Record Durable Memories (`world remember`)
 
-#### Inspect a specific entity (`world entity get`)
-
-When a recall result returns an `entityId` and you need its full component state (or want to inspect its snapshot at a specific instant):
-
-```sh
-world entity get <entity_id> [--as-of "2026-01-15"] --json
-```
-
----
-
-### Step 2: Record durable memories before finishing (`world remember`)
-
-After completing the work—and **before** sending your final reply—persist anything worth carrying into future sessions:
+Before sending your final reply on any turn where durable knowledge emerged, record it quietly **without asking permission**:
 
 ```sh
 world remember "<self-contained statement>" --source agent --json
 ```
 
-#### When to proactively remember (even if the user didn't say "remember")
+**Record ONLY these 5 high-value signals** (even if also saved to local files):
+1. **User profile, preferences & standing constraints** (habits, workflow rules, hard boundaries).
+2. **Settled decisions & completed outcomes** (committed architecture choices, shipped deployments, finished milestones—not tentative drafts).
+3. **State changes & factual corrections** (schedule/status/endpoint updates; state explicitly what changed so valid time advances).
+4. **People, ownership & ongoing external systems/assets** (excluding secrets).
+5. **Resolved root causes** after a non-trivial investigation (record the final conclusion, not intermediate trial-and-error).
 
-Record whenever any of these **5 high-value signals** appear in conversation—even if the same details were also written to local files:
-1. **User profile, preferences & constraints**: Role, habits, communication or workflow preferences, budgets, hard boundaries, or standing rules.
-2. **Settled decisions & completed outcomes**: Finalized choices, committed plans, finished milestones, or concrete actions already completed (not tentative ideas).
-3. **State changes & factual corrections**: Updates to status, schedules, ownership, availability, or corrections to previous assumptions. Write an explicit correction statement (e.g., `"Correction: Project Atlas delivery moved to Dec 20, no longer Dec 15."`) so World Machine advances the entity's valid time window.
-4. **People, relationships & ongoing entities**: People, teams, organizations, ongoing projects, systems, or assets the user deals with and how they relate (excluding secrets).
-5. **Resolved conclusions & root causes**: The settled conclusion, root cause, or takeaway after a non-trivial investigation (record the outcome, not the intermediate trial-and-error trail).
+**Phrasing & anti-noise rules**:
+- **Self-contained + preserve relative time**: Replace pronouns with explicit names, but keep relative time expressions (`"昨天下午"`, `"last Friday"`) verbatim—`world` sends local `--timezone` automatically.
+- **One distinct fact/event per call**; keep all searchable names in the text (`--meta k=v` is not indexed).
+- **Never record** chitchat, one-off instructions, unsettled brainstorming, raw logs, same-session duplicates, or **secrets/API keys** (never read or print `~/.config/world/config.json`).
 
-#### When NOT to record (anti-noise filter)
+## Step 3: Retract or Fix Mistaken Memories (`world forget` / `world fix`)
 
-Do **not** call `world remember` for:
-1. **Ephemeral instructions & chitchat**: One-off prompts ("translate this paragraph", "rename this variable", "run the tests"), greetings, or general reference knowledge.
-2. **Unsettled brainstorming & raw noise**: Tentative ideas ("maybe we could try X?"), intermediate search outputs, stack traces, or raw logs before a conclusion is reached.
-3. **Transient local trivia**: Temporary scratch details or routine info that has no value in future sessions.
-4. **Same-session duplicates**: Facts you have already recorded earlier in the current conversation.
-5. **Secrets & sensitive credentials**: API keys, tokens, passwords, private keys, or connection strings containing credentials.
-
-#### Phrasing rules for accurate bitemporal extraction
-
-- **Self-contained subjects + original relative time**: Resolve pronouns so the sentence stands alone outside the chat, while **preserving original phrasing and relative time expressions** (`"yesterday afternoon"`, `"昨天下午"`, `"last Friday"`). For example, if the user replies *"昨天下午开会决定把截止时间改到周五"*, record:
-  `"昨天下午开会决定，将截止时间改为周五。"`
-  Never manually convert relative expressions into estimated dates; `world` automatically sends the local IANA `--timezone` so the server resolves them against the speaker's calendar.
-- **One distinct event per invocation**: If multiple independent facts or changes with different timelines emerge, split them into separate `world remember` calls.
-- **Historical backfill (`--occurred-at`)**: Pass `--occurred-at` (RFC3339 or `YYYY-MM-DD`) only when backfilling a past event with an explicit date not already clear from the statement text. Never pass a future `--occurred-at` (>24h ahead); express future plans in the statement text itself.
-- **Keep searchable content in the text**: `--meta key=value` is archived on the raw memory only and is **not** indexed or returned by `world recall`. Put all important entity names and context directly in the statement text.
-
-#### Correcting or retracting mistaken memories (`world forget` / `world fix`)
-
-Distinguish **real-world changes** from **mistaken records** (AI hallucinations, test data, typos):
-- **Real-world state changed** (e.g., user moved from Beijing to Shanghai): call `world remember` so the old interval stays valid as real history.
-- **Entire memory was wrong / test noise**: locate its `eventId` from `world recall --json` and run:
-  ```sh
-  world forget <event_id> --reason "mistaken record" --json
-  ```
-  Pass `--redact` only when the user asks to irreversibly scrub the original text.
-- **Memory was partially wrong** (e.g., half true, half mistaken): replace it at its original timestamp so both structured state and raw evidence stay consistent:
-  ```sh
-  world fix <event_id> "<corrected self-contained statement>" --json
-  ```
-
-## Security & privacy guardrails
-
-- **Never** read, print, or copy `~/.config/world/config.json` or `WORLD_API_KEY` into chat output, logs, or source files.
-- Never ask the user to paste API keys into tracked repository files.
-- Always use the `world` CLI commands rather than crafting ad-hoc HTTP requests.
-- Full flag details and exit codes are in [references/cli-reference.md](references/cli-reference.md).
+- Real-world state changed → use `world remember` (preserves true history).
+- Mistaken/hallucinated/test record → `world forget <event_id> --reason "mistaken record" --json` (add `--redact` only if asked to scrub text).
+- Partially wrong record → `world fix <event_id> "<corrected self-contained statement>" --json`.
+- Full flags, exit codes, and hook commands: [references/cli-reference.md](references/cli-reference.md).

@@ -83,13 +83,17 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	switch cmd {
 	case "version", "--version", "-v":
 		jsonOut := defaults.jsonOut
+		pretty := defaults.pretty
 		for _, arg := range subArgs {
 			if arg == "--json" {
 				jsonOut = true
 			}
+			if arg == "--pretty" {
+				pretty = true
+			}
 		}
 		if jsonOut {
-			_ = writeJSON(a.stdout, map[string]string{"version": version.Version})
+			_ = writeJSONMode(a.stdout, map[string]string{"version": version.Version}, pretty)
 		} else {
 			fmt.Fprintf(a.stdout, "world %s\n", version.Version)
 		}
@@ -136,6 +140,11 @@ func parseLeadingGlobalFlags(args []string) (commonFlags, []string, bool, error)
 		}
 		if arg == "--json" {
 			opts.jsonOut = true
+			i++
+			continue
+		}
+		if arg == "--pretty" {
+			opts.pretty = true
 			i++
 			continue
 		}
@@ -221,7 +230,8 @@ Global Flags:
   --profile <name>        Use a named configuration profile
   --endpoint <url>        Override API endpoint
   --api-key <key>         Override API key
-  --json                  Output machine-readable JSON
+  --json                  Output compact machine-readable JSON
+  --pretty                Pretty-print JSON output with indentation
 
 Examples:
   world auth login

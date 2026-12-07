@@ -266,6 +266,60 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(out)) != "{}" {
 		t.Fatalf("expected pass-through after Stop hook already fired in current turn, got %s (err=%v)", string(out), err)
 	}
+
+	// 9. Read-only code/image inspection turn with no durable decision/preference signal skips Stop review.
+	readOnlyTranscript := filepath.Join(t.TempDir(), "readonly.jsonl")
+	_ = os.WriteFile(readOnlyTranscript, []byte(
+		`{"type":"USER_INPUT","content":"帮我看看这张主板接线图和 worker 入口是不是单进程"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"read_file","args":{"Path":"/repo/cmd/worker/main.go"}},{"name":"run_command","args":{"CommandLine":"git status && go test ./..."}}]}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"入口文件确认是 Hatchet 单进程启动，当前测试全部通过。"}`+"\n",
+	), 0o644)
+	payload, _ = json.Marshal(map[string]any{
+		"hookEventName":      "Stop",
+		"continuationActive": false,
+		"terminationReason":  "NO_TOOL_CALL",
+		"transcriptPath":     readOnlyTranscript,
+	})
+	out, err = HandleStop(payload, DialectAuto, true)
+	if err != nil || strings.TrimSpace(string(out)) != "{}" {
+		t.Fatalf("expected pass-through on read-only inspection turn without durable signal, got %s (err=%v)", string(out), err)
+	}
+
+	// 10. Multi-turn cooldown after an unwritten Stop review suppresses subsequent low-signal edit turns,
+	// while an explicit decision or deployment command still triggers review.
+	cooldownTranscript := filepath.Join(t.TempDir(), "cooldown.jsonl")
+	_ = os.WriteFile(cooldownTranscript, []byte(
+		`{"type":"USER_INPUT","content":"先把按钮圆角改成 8px"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/ui.css"}}]}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"已经把按钮圆角改成 8px。"}`+"\n"+
+			string(sysLine)+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"样式微调已完成。"}`+"\n"+
+			`{"type":"USER_INPUT","content":"再把字号调成 14px"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/ui.css"}}]}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"已经把字号调成 14px。"}`+"\n",
+	), 0o644)
+	payload, _ = json.Marshal(map[string]any{
+		"hookEventName":      "Stop",
+		"continuationActive": false,
+		"terminationReason":  "NO_TOOL_CALL",
+		"transcriptPath":     cooldownTranscript,
+	})
+	out, err = HandleStop(payload, DialectAuto, true)
+	if err != nil || strings.TrimSpace(string(out)) != "{}" {
+		t.Fatalf("expected cooldown to skip low-signal consecutive edit turn, got %s (err=%v)", string(out), err)
+	}
+
+	// Appending an explicit decision breaks through cooldown.
+	f, _ := os.OpenFile(cooldownTranscript, os.O_APPEND|os.O_WRONLY, 0o644)
+	_, _ = f.WriteString(
+		`{"type":"USER_INPUT","content":"我们决定设计系统统一采用 8px 圆角规范，不再使用胶囊按钮。"}` + "\n" +
+			`{"type":"PLANNER_RESPONSE","content":"明白，已按新的 8px 圆角规范收敛组件样式。"}` + "\n",
+	)
+	_ = f.Close()
+	out, err = HandleStop(payload, DialectAuto, true)
+	if err != nil || !strings.Contains(string(out), `"decision":"continue"`) {
+		t.Fatalf("expected explicit decision to trigger Stop review even during cooldown, got %s (err=%v)", string(out), err)
+	}
 }
 
 func TestResolveCommandBinAndQuotedPaths(t *testing.T) {

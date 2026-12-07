@@ -31,7 +31,7 @@ func TestHookCLIEndToEnd(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("hook install failed (%d): %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"target": "antigravity"`) || !strings.Contains(out.String(), `"target": "claude"`) {
+	if !strings.Contains(out.String(), `"target":"antigravity"`) || !strings.Contains(out.String(), `"target":"claude"`) {
 		t.Fatalf("expected antigravity and claude installed, got: %s", out.String())
 	}
 	agyHooksRaw, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "hooks.json"))

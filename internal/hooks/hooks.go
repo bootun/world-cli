@@ -34,8 +34,8 @@ const (
 
 const (
 	SessionStartPrompt = "World Machine memory (`world`) is active. " +
-		"1) Before starting any non-trivial task, question, analysis, or planning, run `world recall \"<relevant topic, person, project, or context>\" --max-entities 8 --max-events 10 --json` first to check for helpful prior context or historical state. " +
-		"2) During the conversation, whenever durable preferences, noteworthy events, state changes, decisions, commitments, people/relationship updates, factual corrections, or settled conclusions surface, record them quietly with `world remember \"<self-contained statement>\" --source agent --json` (never store secrets or ephemeral chitchat)."
+		"1) Run `world recall \"<specific topic, person, host, or project>\" --max-entities 5 --max-events 8 --json` FIRST only when cross-session memory could supply context absent from local files: prior session references (\"之前/上次\"), external servers/domains/hardware/accounts, cross-project architecture decisions, or user preferences. SKIP `world recall` for self-contained single-repo code reading, local UI styling, build/test log debugging, or generic technical Q&A. " +
+		"2) Before finishing any turn where durable preferences, settled decisions, completed deployments/milestones, state changes, ownership updates, factual corrections, or root-cause conclusions emerge, record them quietly with `world remember \"<self-contained statement>\" --source agent --json` (never store secrets, unsettled drafts, or ephemeral chitchat)."
 
 	StopReviewPrompt = "Before finishing this turn, briefly review what happened in this turn: did any durable preference, noteworthy event, state change, decision, commitment, relationship/ownership update, factual correction, or settled conclusion emerge that has not yet been saved? " +
 		"If YES: quietly run `world remember \"<self-contained statement>\" --source agent --json` (one call per independent fact/event, preserving original relative time phrases, never storing secrets). " +
@@ -700,7 +700,7 @@ func HandleStop(rawStdin []byte, dialectOverride string, authenticated bool) ([]
 	lastAssistant := firstString(payload, "last_assistant_message")
 
 	summary := inspectTurn(transcriptPath, lastUser, lastAssistant)
-	if summary.AlreadyRemembered || summary.TrivialChitchat {
+	if summary.AlreadyRemembered || summary.TrivialChitchat || summary.SkipLowSignal {
 		return []byte("{}\n"), nil
 	}
 
@@ -750,21 +750,32 @@ func boolField(m map[string]any, keys ...string) bool {
 type turnSummary struct {
 	AlreadyRemembered bool
 	TrivialChitchat   bool
+	SkipLowSignal     bool
 }
+
+const stopUnwrittenCooldownTurns = 3
 
 func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 	var (
 		hasToolCall       bool
+		hasNonReadOnly    bool
+		hasDeployOrCommit bool
 		alreadyRemembered bool
 		userText          = strings.TrimSpace(lastUser)
 		assistantText     = strings.TrimSpace(lastAssistant)
 		parsedTranscript  bool
+		inCooldown        bool
 	)
 
 	if strings.TrimSpace(transcriptPath) != "" {
-		if entries, ok := readLastTurnEntries(transcriptPath); ok && len(entries) > 0 {
+		if all, lastUserIdx, ok := readTranscriptHistory(transcriptPath); ok && len(all) > 0 {
 			parsedTranscript = true
-			for _, e := range entries {
+			current := all
+			if lastUserIdx >= 0 {
+				current = all[lastUserIdx:]
+				inCooldown = hasRecentUnwrittenStop(all[:lastUserIdx], stopUnwrittenCooldownTurns)
+			}
+			for _, e := range current {
 				if e.IsUser && e.Text != "" {
 					userText = e.Text
 				}
@@ -778,7 +789,13 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 				if e.HasToolCall {
 					hasToolCall = true
 				}
-				if e.CalledWorldRemember {
+				if e.HasNonReadOnlyTool {
+					hasNonReadOnly = true
+				}
+				if e.HasDeployOrCommit {
+					hasDeployOrCommit = true
+				}
+				if e.CalledWorldRemember || e.StopHookFired {
 					alreadyRemembered = true
 				}
 			}
@@ -788,16 +805,33 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 	if alreadyRemembered {
 		return turnSummary{AlreadyRemembered: true}
 	}
-	if hasToolCall {
-		return turnSummary{}
-	}
-
-	// Only skip when we actually observed text and it is clearly trivial chitchat.
+	// If we neither parsed a transcript nor received any text fields, keep conservative review.
 	if !parsedTranscript && userText == "" && assistantText == "" {
 		return turnSummary{}
 	}
-	if isTrivialTurnText(userText, assistantText) {
+	if !hasToolCall && isTrivialTurnText(userText, assistantText) {
 		return turnSummary{TrivialChitchat: true}
+	}
+
+	explicitSignal := hasExplicitMemorySignal(userText, assistantText)
+	durableSignal := explicitSignal || hasDurableMemorySignal(userText, assistantText)
+
+	if hasDeployOrCommit || explicitSignal {
+		return turnSummary{}
+	}
+	if inCooldown {
+		return turnSummary{SkipLowSignal: true}
+	}
+	// Do not interrupt mid-dialogue clarifying questions when the user hasn't stated a durable decision yet.
+	if endsWithQuestion(assistantText) && !hasDurableMemorySignal(userText, "") {
+		return turnSummary{SkipLowSignal: true}
+	}
+	if durableSignal {
+		return turnSummary{}
+	}
+	// Pure Q&A, read-only code/image/log inspection, or routine test runs with no durable signal skip review.
+	if !hasNonReadOnly {
+		return turnSummary{SkipLowSignal: true}
 	}
 	return turnSummary{}
 }
@@ -806,13 +840,41 @@ type transcriptEntry struct {
 	IsUser              bool
 	Text                string
 	HasToolCall         bool
+	HasNonReadOnlyTool  bool
+	HasDeployOrCommit   bool
 	CalledWorldRemember bool
+	StopHookFired       bool
 }
 
-func readLastTurnEntries(path string) ([]transcriptEntry, bool) {
+func hasRecentUnwrittenStop(prior []transcriptEntry, windowTurns int) bool {
+	if len(prior) == 0 || windowTurns <= 0 {
+		return false
+	}
+	userTurnsSeen := 0
+	sawRememberSince := false
+	for i := len(prior) - 1; i >= 0; i-- {
+		e := prior[i]
+		if e.CalledWorldRemember {
+			sawRememberSince = true
+			return false
+		}
+		if e.StopHookFired && !sawRememberSince {
+			return true
+		}
+		if e.IsUser {
+			userTurnsSeen++
+			if userTurnsSeen >= windowTurns {
+				break
+			}
+		}
+	}
+	return false
+}
+
+func readTranscriptHistory(path string) ([]transcriptEntry, int, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return nil, -1, false
 	}
 	defer f.Close()
 
@@ -835,7 +897,7 @@ func readLastTurnEntries(path string) ([]transcriptEntry, bool) {
 		all = append(all, entry)
 	}
 	if len(all) == 0 {
-		return nil, false
+		return nil, -1, false
 	}
 	lastUserIdx := -1
 	for i := len(all) - 1; i >= 0; i-- {
@@ -844,10 +906,7 @@ func readLastTurnEntries(path string) ([]transcriptEntry, bool) {
 			break
 		}
 	}
-	if lastUserIdx >= 0 {
-		return all[lastUserIdx:], true
-	}
-	return all, true
+	return all, lastUserIdx, true
 }
 
 func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
@@ -859,13 +918,13 @@ func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
 			text, _ := obj["content"].(string)
 			trimmed := strings.TrimSpace(text)
 			if containsStopReviewPrompt(trimmed) {
-				return transcriptEntry{CalledWorldRemember: true}, true
+				return transcriptEntry{StopHookFired: true}, true
 			}
 			return transcriptEntry{IsUser: true, Text: trimmed}, true
 		case "SYSTEM_MESSAGE":
 			text, _ := obj["content"].(string)
 			if containsStopReviewPrompt(text) {
-				return transcriptEntry{CalledWorldRemember: true}, true
+				return transcriptEntry{StopHookFired: true}, true
 			}
 			return transcriptEntry{}, false
 		case "PLANNER_RESPONSE":
@@ -873,9 +932,8 @@ func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
 			entry := transcriptEntry{Text: strings.TrimSpace(text)}
 			if rawCalls, ok := obj["tool_calls"].([]any); ok && len(rawCalls) > 0 {
 				entry.HasToolCall = true
-				rawJSON, _ := json.Marshal(rawCalls)
-				if containsWorldRemember(string(rawJSON)) {
-					entry.CalledWorldRemember = true
+				for _, c := range rawCalls {
+					classifyToolCallMap(&entry, c)
 				}
 			}
 			return entry, true
@@ -922,10 +980,7 @@ func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
 				}
 			case "tool_use", "function_call":
 				entry.HasToolCall = true
-				rawJSON, _ := json.Marshal(bm)
-				if containsWorldRemember(string(rawJSON)) {
-					entry.CalledWorldRemember = true
-				}
+				classifyToolCallMap(&entry, bm)
 			case "tool_result":
 				// Tool results belong to the ongoing turn, not a fresh human prompt.
 				entry.IsUser = false
@@ -935,23 +990,202 @@ func parseTranscriptLine(obj map[string]any) (transcriptEntry, bool) {
 	}
 	if (role == "user" || role == "system") && containsStopReviewPrompt(entry.Text) {
 		entry.IsUser = false
-		entry.CalledWorldRemember = true
+		entry.StopHookFired = true
 		entry.Text = ""
 	}
 	return entry, true
 }
 
-func containsWorldRemember(s string) bool {
+func classifyToolCallMap(entry *transcriptEntry, raw any) {
+	rawJSON, _ := json.Marshal(raw)
+	s := string(rawJSON)
+	if containsWorldMemoryWrite(s) {
+		entry.CalledWorldRemember = true
+		return
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		entry.HasNonReadOnlyTool = true
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(firstString(m, "name", "tool", "tool_name")))
+	if isReadOnlyToolName(name) {
+		return
+	}
+	if isCommandToolName(name) {
+		cmd := extractCommandString(m)
+		if cmd != "" {
+			if isDeployOrCommitCommand(cmd) {
+				entry.HasDeployOrCommit = true
+				entry.HasNonReadOnlyTool = true
+				return
+			}
+			if isReadOnlyShellCommand(cmd) {
+				return
+			}
+		}
+	}
+	entry.HasNonReadOnlyTool = true
+}
+
+func isReadOnlyToolName(name string) bool {
+	switch name {
+	case "read_file", "view_file", "view_file_outline", "view_code_item",
+		"grep_search", "find_by_name", "list_dir", "list_resources", "read_resource",
+		"glob", "grep", "read", "ls", "search_web", "web_search", "web_fetch",
+		"read_url_content", "update_focus", "update_steps", "task_boundary",
+		"manage_task", "manage_subagents", "list_plugin_accounts", "search_marketplace",
+		"todo_write", "todowrite", "think":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCommandToolName(name string) bool {
+	switch name {
+	case "run_command", "bash", "shell", "execute_command", "exec_command", "command":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractCommandString(m map[string]any) string {
+	for _, key := range []string{"args", "input", "arguments", "parameters"} {
+		switch v := m[key].(type) {
+		case map[string]any:
+			if cmd := firstString(v, "CommandLine", "command", "cmd", "script"); cmd != "" {
+				return cmd
+			}
+		case string:
+			var parsed map[string]any
+			if json.Unmarshal([]byte(v), &parsed) == nil {
+				if cmd := firstString(parsed, "CommandLine", "command", "cmd", "script"); cmd != "" {
+					return cmd
+				}
+			}
+		}
+	}
+	return firstString(m, "CommandLine", "command", "cmd")
+}
+
+func isDeployOrCommitCommand(cmd string) bool {
+	lower := strings.ToLower(cmd)
+	for _, cue := range []string{
+		"git commit", "git push", "git merge", "docker compose", "docker-compose",
+		"kubectl apply", "kubectl rollout", "helm upgrade", "terraform apply",
+		"systemctl restart", "systemctl reload", "rsync ", "gh pr merge",
+	} {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+var readOnlyCommandPrefixes = []string{
+	"world recall", "world entity", "world auth status", "world config get", "world config list", "world hook status", "world version",
+	"git status", "git diff", "git log", "git show", "git branch", "git rev-parse", "git remote",
+	"ls", "find ", "fd ", "rg ", "grep ", "cat ", "head ", "tail ", "wc ", "stat ", "file ", "which ", "pwd", "echo ", "true",
+	"dig ", "ping ", "ps ", "lsof ", "tailscale status", "uname", "whoami", "date", "env",
+	"go test", "go vet", "go list", "gofmt -l", "buf lint", "buf format --diff",
+	"make test", "make verify", "make vet", "npm test", "pnpm test", "yarn test", "pytest", "cargo test", "cargo check",
+}
+
+func isReadOnlyShellCommand(cmd string) bool {
+	lower := strings.ToLower(strings.TrimSpace(cmd))
+	if lower == "" {
+		return true
+	}
+	if isDeployOrCommitCommand(lower) || strings.Contains(lower, "rm ") || strings.Contains(lower, "mv ") ||
+		strings.Contains(lower, "cp ") || strings.Contains(lower, " >") || strings.Contains(lower, "tee ") {
+		return false
+	}
+	// Split chained commands on &&, ;, ||, | and verify every segment is read-only.
+	segments := strings.FieldsFunc(lower, func(r rune) bool {
+		return r == ';' || r == '|' || r == '\n'
+	})
+	checked := 0
+	for _, seg := range segments {
+		for _, part := range strings.Split(seg, "&&") {
+			p := strings.TrimSpace(part)
+			p = strings.TrimLeft(p, "()")
+			p = strings.TrimSpace(p)
+			if p == "" || p == "true" {
+				continue
+			}
+			checked++
+			matched := false
+			for _, prefix := range readOnlyCommandPrefixes {
+				if p == strings.TrimSpace(prefix) || strings.HasPrefix(p, prefix) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	return checked > 0
+}
+
+func containsWorldMemoryWrite(s string) bool {
 	lower := strings.ToLower(s)
-	return strings.Contains(lower, "world remember") ||
-		strings.Contains(lower, "world\" remember") ||
-		strings.Contains(lower, "world.exe remember") ||
-		strings.Contains(lower, "world.exe\" remember")
+	for _, verb := range []string{"remember", "forget", "retract", "fix", "supersede"} {
+		if strings.Contains(lower, "world "+verb) ||
+			strings.Contains(lower, "world\" "+verb) ||
+			strings.Contains(lower, "world.exe "+verb) ||
+			strings.Contains(lower, "world.exe\" "+verb) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsStopReviewPrompt(s string) bool {
 	return strings.Contains(s, "Before finishing this turn, briefly review what happened in this turn:") ||
 		strings.Contains(s, "Stop hook blocked termination:")
+}
+
+var explicitMemoryCues = []string{
+	"记住", "记一下", "帮我记", "我的偏好", "我喜欢", "我不喜欢", "以后都用", "以后不要",
+	"我们决定", "今天敲定", "已经敲定", "正式定案", "最终定为", "已部署上线", "已完成上线",
+	"remember this", "remember that", "my preference is", "i prefer ", "we decided", "deployed to production",
+}
+
+var durableMemoryCues = []string{
+	"决定", "敲定", "定案", "选型", "采用", "切换为", "调整到", "调整为", "改为", "定在",
+	"排期", "截止时间", "负责", "试点", "结论", "根因", "已上线", "已部署", "已合入",
+	"已推送", "迁移完成", "采购", "偏好", "统一使用", "禁止使用", "更正",
+	"decided", "settled on", "agreed to", "root cause", "switched to", "deadline",
+	"deployed", "merged and pushed", "prefer ", "always use", "never use",
+}
+
+func hasExplicitMemorySignal(userText, assistantText string) bool {
+	combined := strings.ToLower(userText + "\n" + assistantText)
+	for _, cue := range explicitMemoryCues {
+		if strings.Contains(combined, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDurableMemorySignal(userText, assistantText string) bool {
+	combined := strings.ToLower(userText + "\n" + assistantText)
+	for _, cue := range durableMemoryCues {
+		if strings.Contains(combined, cue) {
+			return true
+		}
+	}
+	return false
+}
+
+func endsWithQuestion(text string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(text), " \t\n\r\"'`*)】]")
+	return strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？")
 }
 
 var trivialPhrases = map[string]bool{

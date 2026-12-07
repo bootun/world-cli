@@ -87,7 +87,7 @@ func (a *App) runHookInstall(args []string, defaults commonFlags) int {
 		if results == nil {
 			results = []hooks.TargetStatus{}
 		}
-		if err := writeJSON(a.stdout, map[string]any{"installed": results}); err != nil {
+		if err := writeJSONMode(a.stdout, map[string]any{"installed": results}, common.pretty); err != nil {
 			return a.fail(err)
 		}
 		return exitOK
@@ -152,7 +152,7 @@ func (a *App) runHookUninstall(args []string, defaults commonFlags) int {
 		if results == nil {
 			results = []hooks.TargetStatus{}
 		}
-		if err := writeJSON(a.stdout, map[string]any{"uninstalled": results}); err != nil {
+		if err := writeJSONMode(a.stdout, map[string]any{"uninstalled": results}, common.pretty); err != nil {
 			return a.fail(err)
 		}
 		return exitOK
@@ -205,7 +205,7 @@ func (a *App) runHookStatus(args []string, defaults commonFlags) int {
 	}
 
 	if common.jsonOut {
-		if err := writeJSON(a.stdout, map[string]any{"targets": results}); err != nil {
+		if err := writeJSONMode(a.stdout, map[string]any{"targets": results}, common.pretty); err != nil {
 			return a.fail(err)
 		}
 		return exitOK

@@ -116,22 +116,26 @@ type SupersedeMemoryResponse struct {
 	Deduplicated bool   `json:"deduplicated"`
 }
 
+func Uint32(v uint32) *uint32 { return &v }
+
 type ComponentView struct {
-	ComponentType   string         `json:"componentType"`
-	SchemaVersion   string         `json:"schemaVersion"`
+	ComponentType   string         `json:"componentType,omitempty"`
+	SchemaVersion   string         `json:"schemaVersion,omitempty"`
 	Payload         map[string]any `json:"payload"`
-	ValidFromMs     Int64          `json:"validFromMs"`
-	ValidToMs       Int64          `json:"validToMs"`
+	ValidFromMs     Int64          `json:"validFromMs,omitempty"`
+	ValidToMs       Int64          `json:"validToMs,omitempty"`
 	Confidence      *float64       `json:"confidence,omitempty"`
-	EpistemicStatus string         `json:"epistemicStatus"`
+	EpistemicStatus string         `json:"epistemicStatus,omitempty"`
 }
 
 type EntityView struct {
-	EntityID      string                   `json:"entityId"`
-	CanonicalName string                   `json:"canonicalName"`
-	EntityType    string                   `json:"entityType"`
-	Aliases       []string                 `json:"aliases,omitempty"`
-	Components    map[string]ComponentView `json:"components,omitempty"`
+	EntityID          string                   `json:"entityId"`
+	CanonicalName     string                   `json:"canonicalName"`
+	EntityType        string                   `json:"entityType,omitempty"`
+	Aliases           []string                 `json:"aliases,omitempty"`
+	Components        map[string]ComponentView `json:"components,omitempty"`
+	TotalComponents   uint32                   `json:"totalComponents,omitempty"`
+	OmittedComponents uint32                   `json:"omittedComponents,omitempty"`
 }
 
 type GetEntityResponse struct {
@@ -139,10 +143,11 @@ type GetEntityResponse struct {
 }
 
 type RecallRequest struct {
-	Query           string
-	MaxEntities     uint32
-	MaxEvents       uint32
-	AsOfValidTimeMs int64
+	Query                  string
+	MaxEntities            *uint32
+	MaxEvents              *uint32
+	MaxComponentsPerEntity *uint32
+	AsOfValidTimeMs        int64
 }
 
 type MemoryView struct {
@@ -152,9 +157,16 @@ type MemoryView struct {
 	AffectedEntityIds []string `json:"affectedEntityIds,omitempty"`
 }
 
+type RecallBudget struct {
+	OmittedEntities   uint32 `json:"omittedEntities,omitempty"`
+	OmittedComponents uint32 `json:"omittedComponents,omitempty"`
+	OmittedMemories   uint32 `json:"omittedMemories,omitempty"`
+}
+
 type RecallResponse struct {
-	Entities []EntityView `json:"entities"`
-	Memories []MemoryView `json:"memories"`
+	Entities []EntityView  `json:"entities"`
+	Memories []MemoryView  `json:"memories"`
+	Budget   *RecallBudget `json:"budget,omitempty"`
 }
 
 type Client struct {
@@ -255,11 +267,14 @@ func (c *Client) WriteMemory(ctx context.Context, req WriteMemoryRequest) (Write
 func (c *Client) Recall(ctx context.Context, req RecallRequest) (RecallResponse, error) {
 	q := url.Values{}
 	q.Set("query", req.Query)
-	if req.MaxEntities > 0 {
-		q.Set("maxEntities", strconv.FormatUint(uint64(req.MaxEntities), 10))
+	if req.MaxEntities != nil {
+		q.Set("maxEntities", strconv.FormatUint(uint64(*req.MaxEntities), 10))
 	}
-	if req.MaxEvents > 0 {
-		q.Set("maxEvents", strconv.FormatUint(uint64(req.MaxEvents), 10))
+	if req.MaxEvents != nil {
+		q.Set("maxEvents", strconv.FormatUint(uint64(*req.MaxEvents), 10))
+	}
+	if req.MaxComponentsPerEntity != nil {
+		q.Set("maxComponentsPerEntity", strconv.FormatUint(uint64(*req.MaxComponentsPerEntity), 10))
 	}
 	if req.AsOfValidTimeMs != 0 {
 		q.Set("asOfValidTimeMs", strconv.FormatInt(req.AsOfValidTimeMs, 10))

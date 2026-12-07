@@ -70,7 +70,7 @@ func (a *App) runEntity(ctx context.Context, args []string, defaults commonFlags
 	}
 
 	if common.jsonOut || res.Output == "json" {
-		_ = writeJSON(a.stdout, out)
+		_ = writeJSONMode(a.stdout, out, common.pretty)
 		return exitOK
 	}
 	if out.Entity == nil {

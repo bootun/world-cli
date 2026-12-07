@@ -38,6 +38,7 @@ type commonFlags struct {
 	endpoint string
 	apiKey   string
 	jsonOut  bool
+	pretty   bool
 }
 
 func registerCommonFlags(fs *flag.FlagSet, dst *commonFlags, defaults commonFlags) {
@@ -45,7 +46,8 @@ func registerCommonFlags(fs *flag.FlagSet, dst *commonFlags, defaults commonFlag
 	fs.StringVar(&dst.profile, "profile", defaults.profile, "config profile name")
 	fs.StringVar(&dst.endpoint, "endpoint", defaults.endpoint, "API base URL")
 	fs.StringVar(&dst.apiKey, "api-key", defaults.apiKey, "API key override")
-	fs.BoolVar(&dst.jsonOut, "json", defaults.jsonOut, "output JSON")
+	fs.BoolVar(&dst.jsonOut, "json", defaults.jsonOut, "output compact JSON")
+	fs.BoolVar(&dst.pretty, "pretty", defaults.pretty, "pretty-print JSON output with indentation")
 }
 
 func commonValueFlags() map[string]bool {

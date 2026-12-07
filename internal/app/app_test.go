@@ -52,10 +52,17 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&seenRemember)
 			_, _ = w.Write([]byte(`{"eventId":"evt_001","deduplicated":false}`))
 		case "/v1/memories:recall":
+			if r.URL.Query().Get("query") == "OnlyMem" {
+				if r.URL.Query().Get("maxEntities") != "0" || r.URL.Query().Get("maxEvents") != "8" || r.URL.Query().Get("maxComponentsPerEntity") != "3" {
+					t.Fatalf("expected explicit zero maxEntities in URL: %s", r.URL.RawQuery)
+				}
+				_, _ = w.Write([]byte(`{"entities":[],"memories":[{"eventId":"evt_001","occurredAtMs":"1731920000000","summary":"Only memory"}]}`))
+				return
+			}
 			if r.URL.Query().Get("query") != "Atlas" || r.URL.Query().Get("asOfValidTimeMs") == "" {
 				t.Fatalf("unexpected recall query: %s", r.URL.RawQuery)
 			}
-			_, _ = w.Write([]byte(`{"entities":[{"entityId":"ent_1","canonicalName":"Atlas","entityType":"Project"}],"memories":[{"eventId":"evt_001","occurredAtMs":"1731920000000","summary":"Project Atlas"}]}`))
+			_, _ = w.Write([]byte(`{"entities":[{"entityId":"ent_1","canonicalName":"Atlas","entityType":"Project","totalComponents":6,"omittedComponents":5,"components":{"Decision/dec:1":{"componentType":"Decision","schemaVersion":"wm.r1","payload":{"topic":"codename","decision":"Atlas"},"validFromMs":"1731920000000","validToMs":"0","confidence":1,"epistemicStatus":"stated_claim"}}}],"memories":[{"eventId":"evt_001","occurredAtMs":"1731920000000","summary":"Project Atlas"}],"budget":{"omittedComponents":5}}`))
 		case "/v1/entities/ent_1":
 			_, _ = w.Write([]byte(`{"entity":{"entityId":"ent_1","canonicalName":"Atlas","entityType":"Project"}}`))
 		case "/v1/memories/evt_001:retract":
@@ -83,7 +90,7 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("status failed (%d): %s %s", code, out.String(), errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"validKey"`) && !strings.Contains(out.String(), `"authenticated": true`) {
+	if !strings.Contains(out.String(), `"validKey"`) && !strings.Contains(out.String(), `"authenticated":true`) {
 		t.Fatalf("expected authenticated=true in status output: %s", out.String())
 	}
 
@@ -106,7 +113,7 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	if seenRemember["timezone"] != "Asia/Shanghai" || seenRemember["source"] != "cli-test" {
 		t.Fatalf("unexpected remember payload: %#v", seenRemember)
 	}
-	if !strings.Contains(out.String(), `"eventId": "evt_001"`) || !strings.Contains(out.String(), `"deduplicated": false`) {
+	if !strings.Contains(out.String(), `"eventId":"evt_001"`) || !strings.Contains(out.String(), `"deduplicated":false`) {
 		t.Fatalf("unexpected remember output: %s", out.String())
 	}
 
@@ -115,8 +122,24 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("recall failed (%d): %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"canonicalName": "Atlas"`) || !strings.Contains(out.String(), `"eventId": "evt_001"`) {
+	if !strings.Contains(out.String(), `"canonicalName":"Atlas"`) || !strings.Contains(out.String(), `"eventId":"evt_001"`) || !strings.Contains(out.String(), `"omittedComponents":5`) {
 		t.Fatalf("unexpected recall output: %s", out.String())
+	}
+	// Compact agent JSON omits constant default fields and multi-line indentation.
+	if strings.Contains(out.String(), "\n  ") || strings.Contains(out.String(), `"wm.r1"`) || strings.Contains(out.String(), `"stated_claim"`) || strings.Contains(out.String(), `"validToMs"`) {
+		t.Fatalf("expected compact recall output without default noise fields, got: %s", out.String())
+	}
+
+	out.Reset()
+	code = a.Run(context.Background(), []string{"recall", "Atlas", "--as-of", "2026-11-18", "--json", "--pretty"})
+	if code != exitOK || !strings.Contains(out.String(), "\n  \"entities\":") {
+		t.Fatalf("expected indented JSON with --pretty, got code=%d out=%s", code, out.String())
+	}
+
+	out.Reset()
+	code = a.Run(context.Background(), []string{"recall", "OnlyMem", "--max-entities", "0", "--max-events", "8", "--max-components", "3", "--json"})
+	if code != exitOK || !strings.Contains(out.String(), `"summary":"Only memory"`) {
+		t.Fatalf("expected --max-entities 0 recall to succeed, got code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 
 	out.Reset()
@@ -124,7 +147,7 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("entity get failed (%d): %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"entityId": "ent_1"`) {
+	if !strings.Contains(out.String(), `"entityId":"ent_1"`) {
 		t.Fatalf("unexpected entity output: %s", out.String())
 	}
 
@@ -133,7 +156,7 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("forget failed (%d): %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"status": "retracted"`) {
+	if !strings.Contains(out.String(), `"status":"retracted"`) {
 		t.Fatalf("unexpected forget output: %s", out.String())
 	}
 
@@ -142,7 +165,7 @@ func TestRememberRecallAndEntityFlow(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("fix failed (%d): %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), `"newEventId": "evt_002"`) {
+	if !strings.Contains(out.String(), `"newEventId":"evt_002"`) {
 		t.Fatalf("unexpected fix output: %s", out.String())
 	}
 }
