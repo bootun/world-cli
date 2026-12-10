@@ -39,7 +39,7 @@ const (
 
 const (
 	SessionStartPrompt = "World Machine memory (`world`) is active. " +
-		"1) Run `world recall \"<specific topic, person, host, or project>\" --max-entities 5 --max-events 8 --json` FIRST only when cross-session memory could supply context absent from local files: prior session references (\"之前/上次\"), external servers/domains/hardware/accounts, cross-project architecture decisions, or user preferences. SKIP `world recall` for self-contained single-repo code reading, local UI styling, build/test log debugging, or generic technical Q&A. " +
+		"1) Run `world recall \"<2-4 specific keywords: project, host, person, or topic>\" --max-entities 5 --max-events 8 --json` FIRST only when cross-session memory could supply context absent from local files: prior session references (\"之前/上次\"), external servers/domains/hardware/accounts, cross-project architecture decisions, or user preferences. SKIP `world recall` for self-contained single-repo code reading, local UI styling, build/test log debugging, or generic technical Q&A. " +
 		"2) Before finishing any turn where durable preferences, settled decisions, completed deployments/milestones, state changes, ownership updates, factual corrections, or root-cause conclusions emerge, record them quietly with `world remember \"<self-contained statement>\" --source agent --json` (never store secrets, unsettled drafts, or ephemeral chitchat)."
 
 	maxDigestUserBytes      = 4096
@@ -720,8 +720,9 @@ func InspectStopTurn(rawStdin []byte, dialectOverride string, authenticated bool
 	transcriptPath := firstString(payload, "transcriptPath", "transcript_path")
 	lastUser := firstString(payload, "lastUserInput", "prompt")
 	lastAssistant := firstString(payload, "last_assistant_message")
+	workspaceHint := extractWorkspaceHint(payload)
 
-	summary := inspectTurn(transcriptPath, lastUser, lastAssistant)
+	summary := inspectTurn(transcriptPath, lastUser, lastAssistant, workspaceHint)
 	if summary.AlreadyRemembered || summary.TrivialChitchat || summary.SkipLowSignal {
 		return nil, false
 	}
@@ -884,15 +885,15 @@ type turnSummary struct {
 	ToolSummary       string
 }
 
-func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
+func inspectTurn(transcriptPath, lastUser, lastAssistant, workspaceHint string) turnSummary {
 	var (
 		hasToolCall       bool
-		hasNonReadOnly    bool
-		hasDeployOrCommit bool
+		hasDeployOrInfra  bool
 		alreadyRemembered bool
 		userText          = strings.TrimSpace(lastUser)
 		assistantText     = strings.TrimSpace(lastAssistant)
 		toolNotes         []string
+		detectedRepo      = strings.TrimSpace(workspaceHint)
 		turnIndex         int
 	)
 
@@ -918,14 +919,14 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 				if e.HasToolCall {
 					hasToolCall = true
 				}
-				if e.HasNonReadOnlyTool {
-					hasNonReadOnly = true
-				}
 				if e.HasDeployOrCommit {
-					hasDeployOrCommit = true
+					hasDeployOrInfra = true
 				}
 				if e.CalledWorldRemember {
 					alreadyRemembered = true
+				}
+				if detectedRepo == "" && e.WorkspaceHint != "" {
+					detectedRepo = e.WorkspaceHint
 				}
 				for _, note := range e.ToolNotes {
 					if !slices.Contains(toolNotes, note) {
@@ -946,30 +947,37 @@ func inspectTurn(transcriptPath, lastUser, lastAssistant string) turnSummary {
 		return turnSummary{TrivialChitchat: true}
 	}
 
-	explicitSignal := hasExplicitMemorySignal(userText, assistantText)
-	durableSignal := explicitSignal || hasDurableMemorySignal(userText, assistantText)
+	// Build concise tool/workspace summary so turn_digest always knows the
+	// concrete project/repo name instead of writing "本项目".
+	var summaryParts []string
+	if detectedRepo != "" {
+		summaryParts = append(summaryParts, "workspace="+detectedRepo)
+	}
+	summaryParts = append(summaryParts, toolNotes...)
 
 	out := turnSummary{
 		TurnIndex:     turnIndex,
 		UserText:      userText,
 		AssistantText: assistantText,
-		ToolSummary:   strings.Join(toolNotes, "; "),
+		ToolSummary:   strings.Join(summaryParts, "; "),
 	}
-	if hasDeployOrCommit || explicitSignal {
+
+	explicitSignal := hasExplicitMemorySignal(userText, assistantText)
+	if hasDeployOrInfra || explicitSignal {
 		return out
 	}
 	// Do not digest mid-dialogue clarifying questions when the user hasn't stated a durable decision yet.
-	if endsWithQuestion(assistantText) && !hasDurableMemorySignal(userText, "") {
+	if endsWithQuestion(assistantText) && !hasDurableUserSignal(userText) {
 		return turnSummary{SkipLowSignal: true}
 	}
-	if durableSignal {
+	// Only trigger background digestion when there is a genuine cross-session
+	// durable signal (explicit user preference/rule/infra/decision or a high-bar
+	// shipped/root-cause/infra outcome). Routine local file edits, UI tweaks,
+	// refactors, and test runs do NOT qualify on their own.
+	if hasDurableUserSignal(userText) || hasStrongOutcomeSignal(assistantText) {
 		return out
 	}
-	// Pure Q&A, read-only code/image/log inspection, or routine test runs with no durable signal skip digestion.
-	if !hasNonReadOnly {
-		return turnSummary{SkipLowSignal: true}
-	}
-	return out
+	return turnSummary{SkipLowSignal: true}
 }
 
 type transcriptEntry struct {
@@ -979,6 +987,7 @@ type transcriptEntry struct {
 	HasNonReadOnlyTool  bool
 	HasDeployOrCommit   bool
 	CalledWorldRemember bool
+	WorkspaceHint       string
 	ToolNotes           []string
 }
 
@@ -1106,6 +1115,9 @@ func classifyToolCallMap(entry *transcriptEntry, raw any) {
 		entry.HasNonReadOnlyTool = true
 		return
 	}
+	if entry.WorkspaceHint == "" {
+		entry.WorkspaceHint = extractRepoFromToolCall(m)
+	}
 	name := strings.ToLower(strings.TrimSpace(firstString(m, "name", "tool", "tool_name")))
 	if isReadOnlyToolName(name) {
 		return
@@ -1122,10 +1134,10 @@ func classifyToolCallMap(entry *transcriptEntry, raw any) {
 			if isReadOnlyShellCommand(cmd) {
 				return
 			}
-			entry.ToolNotes = append(entry.ToolNotes, truncateUTF8(cmd, 180))
+			if strings.Contains(strings.ToLower(cmd), "git commit") {
+				entry.ToolNotes = append(entry.ToolNotes, truncateUTF8(cmd, 180))
+			}
 		}
-	} else if name != "" {
-		entry.ToolNotes = append(entry.ToolNotes, name)
 	}
 	entry.HasNonReadOnlyTool = true
 }
@@ -1175,15 +1187,63 @@ func extractCommandString(m map[string]any) string {
 func isDeployOrCommitCommand(cmd string) bool {
 	lower := strings.ToLower(cmd)
 	for _, cue := range []string{
-		"git commit", "git push", "git merge", "docker compose", "docker-compose",
+		"git push", "git tag ", "docker compose", "docker-compose",
 		"kubectl apply", "kubectl rollout", "helm upgrade", "terraform apply",
-		"systemctl restart", "systemctl reload", "rsync ", "gh pr merge",
+		"systemctl restart", "systemctl reload", "systemctl enable", "gh pr merge", "gh release create",
 	} {
 		if strings.Contains(lower, cue) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractWorkspaceHint(payload map[string]any) string {
+	for _, key := range []string{"cwd", "workspacePath", "workspace_path", "workingDirectory", "projectDir"} {
+		if p := firstString(payload, key); p != "" {
+			if repo := repoNameFromPath(p); repo != "" {
+				return repo
+			}
+		}
+	}
+	return ""
+}
+
+func extractRepoFromToolCall(m map[string]any) string {
+	for _, key := range []string{"args", "input", "arguments", "parameters"} {
+		switch v := m[key].(type) {
+		case map[string]any:
+			for _, pk := range []string{"Path", "path", "TargetFile", "file_path", "DirectoryPath", "Cwd", "cwd"} {
+				if p := firstString(v, pk); p != "" {
+					p = strings.Trim(p, `"`)
+					if repo := repoNameFromPath(p); repo != "" {
+						return repo
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func repoNameFromPath(p string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(cleaned), "/")
+	for i := 0; i < len(parts); i++ {
+		if parts[i] == "code" || parts[i] == "repos" || parts[i] == "projects" || parts[i] == "workspace" {
+			// Handle /Users/.../code/<org>/<repo> or /Users/.../code/<repo>
+			if i+2 < len(parts) && !strings.HasPrefix(parts[i+2], ".") && parts[i+2] != "internal" && parts[i+2] != "cmd" && parts[i+2] != "apps" && parts[i+2] != "src" && parts[i+2] != "docs" && parts[i+2] != "web" {
+				return parts[i+2]
+			}
+			if i+1 < len(parts) && !strings.HasPrefix(parts[i+1], ".") {
+				return parts[i+1]
+			}
+		}
+	}
+	return ""
 }
 
 var readOnlyCommandPrefixes = []string{
@@ -1249,16 +1309,29 @@ func containsWorldMemoryWrite(s string) bool {
 var explicitMemoryCues = []string{
 	"记住", "记一下", "帮我记", "我的偏好", "我喜欢", "我不喜欢", "以后都用", "以后不要",
 	"我们决定", "今天敲定", "已经敲定", "正式定案", "最终定为", "已部署上线", "已完成上线",
+	"禁止使用", "禁止将其", "不要用于", "统一使用",
 	"remember this", "remember that", "my preference is", "i prefer ", "we decided", "deployed to production",
 }
 
-var durableMemoryCues = []string{
-	"决定", "敲定", "定案", "选型", "采用", "切换为", "调整到", "调整为", "改为", "定在",
-	"排期", "截止时间", "负责", "试点", "结论", "根因", "已上线", "已部署", "已合入",
-	"已推送", "迁移完成", "采购", "偏好", "统一使用", "禁止使用", "更正",
-	"decided", "settled on", "agreed to", "root cause", "switched to", "deadline",
-	"deployed", "merged and pushed", "prefer ", "always use", "never use",
+// durableUserCues are high-signal cues spoken by the USER that indicate
+// standing preferences, external infrastructure, settled decisions, or
+// explicit cross-session commitments.
+var durableUserCues = []string{
+	"敲定", "定案", "选型", "决定先", "决定用", "决定把", "以后", "偏好", "排期", "截止时间",
+	"迁移到", "新开了", "服务器", "安全组", "域名", "我的机器", "个人机器", "不是公司",
+	"decided", "settled on", "agreed to", "deadline", "prefer ", "always use", "never use", "migrate to",
 }
+
+// strongOutcomeCues are high-signal cross-session outcomes confirmed by the
+// assistant (shipped deployments, verified root causes, infra changes),
+// deliberately excluding common coding verbs like "改为"/"调整为"/"采用".
+var strongOutcomeCues = []string{
+	"已部署上线", "已上线", "部署成功", "发版成功", "推送并触发", "迁移完成", "全链路验收通过",
+	"根因已定位", "根本原因是", "根因是", "已配置免密", "已签发", "已写入 authorized_keys",
+	"deployed to production", "root cause is", "root cause:", "migration completed", "released v",
+}
+
+var reIPv4Cue = regexp.MustCompile(`\b(?:[1-9]\d{0,2}\.){3}\d{1,3}\b`)
 
 func hasExplicitMemorySignal(userText, assistantText string) bool {
 	combined := strings.ToLower(userText + "\n" + assistantText)
@@ -1270,10 +1343,20 @@ func hasExplicitMemorySignal(userText, assistantText string) bool {
 	return false
 }
 
-func hasDurableMemorySignal(userText, assistantText string) bool {
-	combined := strings.ToLower(userText + "\n" + assistantText)
-	for _, cue := range durableMemoryCues {
-		if strings.Contains(combined, cue) {
+func hasDurableUserSignal(userText string) bool {
+	lower := strings.ToLower(userText)
+	for _, cue := range durableUserCues {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return reIPv4Cue.MatchString(userText)
+}
+
+func hasStrongOutcomeSignal(assistantText string) bool {
+	lower := strings.ToLower(assistantText)
+	for _, cue := range strongOutcomeCues {
+		if strings.Contains(lower, cue) {
 			return true
 		}
 	}

@@ -18,9 +18,10 @@ Run `world recall` **before** starting work **only when cross-session memory can
 **SKIP `world recall`** for self-contained single-repository code reading, local UI/CSS tweaks, build/test log debugging, or generic programming Q&A.
 
 ```sh
-world recall "<specific topic, host, person, or project>" --max-entities 5 --max-events 8 --json
+world recall "<2-4 specific keywords: project, host, person, or topic>" --max-entities 5 --max-events 8 --json
 ```
 
+- Keep queries focused on 2–4 specific identifiers (project name, host/IP, domain, person, or feature term) rather than long generic keyword lists.
 - Output is compact single-line JSON (`--pretty` for indented human inspection).
 - Pass `--max-entities 0` when you only want raw `memories`, or `--max-events 0` for `entities` only.
 - Each entity returns its top query-relevant components (`--max-components <n>`, default `5`). If `omittedComponents > 0` and you need the entity's full profile, drill down with:

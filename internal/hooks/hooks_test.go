@@ -258,6 +258,44 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 	if cand, ok := InspectStopTurn(payload, DialectAuto, true); ok || cand != nil {
 		t.Fatalf("expected skip on read-only inspection turn without durable signal, got %+v", cand)
 	}
+
+	// 9. Routine local UI/code edit + test run with no cross-session durable signal skips digestion.
+	routineEditTranscript := filepath.Join(t.TempDir(), "routine_edit.jsonl")
+	_ = os.WriteFile(routineEditTranscript, []byte(
+		`{"type":"USER_INPUT","content":"把设置弹窗右上角的叉号默认选中效果去掉，颜色改为浅灰"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"edit_file","args":{"Path":"/Users/staff/code/bootun/smart-core/apps/web/public/app.css"}},{"name":"run_command","args":{"CommandLine":"go test ./apps/web/..."}}]}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"已将关闭按钮样式改为浅灰并去掉默认选中态，go test 全部通过。"}`+"\n",
+	), 0o644)
+	payload, _ = json.Marshal(map[string]any{
+		"hookEventName":      "Stop",
+		"continuationActive": false,
+		"terminationReason":  "NO_TOOL_CALL",
+		"transcriptPath":     routineEditTranscript,
+	})
+	if cand, ok := InspectStopTurn(payload, DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected skip on routine local UI edit turn, got %+v", cand)
+	}
+
+	// 10. Production deploy/push turn extracts workspace hint into ToolSummary.
+	deployTranscript := filepath.Join(t.TempDir(), "deploy.jsonl")
+	_ = os.WriteFile(deployTranscript, []byte(
+		`{"type":"USER_INPUT","content":"把修复推上去发版吧"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"edit_file","args":{"Path":"/Users/staff/code/bootun/smart-core/apps/web/public/app.js"}},{"name":"run_command","args":{"CommandLine":"git push origin main && git tag v0.3.6 && git push origin v0.3.6"}}]}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"已推送并打标签 v0.3.6 触发发版。"}`+"\n",
+	), 0o644)
+	payload, _ = json.Marshal(map[string]any{
+		"hookEventName":      "Stop",
+		"continuationActive": false,
+		"terminationReason":  "NO_TOOL_CALL",
+		"transcriptPath":     deployTranscript,
+	})
+	cand, ok = InspectStopTurn(payload, DialectAuto, true)
+	if !ok || cand == nil {
+		t.Fatal("expected deploy/push turn to trigger digestion")
+	}
+	if !strings.Contains(cand.ToolSummary, "workspace=smart-core") {
+		t.Fatalf("expected workspace hint in ToolSummary, got %q", cand.ToolSummary)
+	}
 }
 
 func TestResolveCommandBinAndQuotedPaths(t *testing.T) {
