@@ -8,6 +8,9 @@ import (
 )
 
 func SpawnDetached(bin string, args []string) error {
+	if Disabled() {
+		return nil
+	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = nil

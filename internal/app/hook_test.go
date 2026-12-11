@@ -147,3 +147,56 @@ func TestHookCLIEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected uninstall output: %s", out.String())
 	}
 }
+
+func TestWorldHookDisableSkipsConfigAndNetwork(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected network call %s %s when WORLD_HOOK_DISABLE is set", r.Method, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	// Write a corrupt config file; disabled hooks must not read it.
+	badCfgPath := filepath.Join(t.TempDir(), "world", "config.json")
+	if err := os.MkdirAll(filepath.Dir(badCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badCfgPath, []byte(`{corrupt-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	payloadFile := filepath.Join(t.TempDir(), "turn.json")
+	if err := os.WriteFile(payloadFile, []byte(`{"turnDigestKey":"abc123","userText":"记住我喜欢深色模式","assistantText":"好的"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, envVal := range []string{"1", "true", " YES "} {
+		t.Setenv("WORLD_HOOK_DISABLE", envVal)
+
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			stdin   string
+			wantOut string
+		}{
+			{"session-start", []string{"hook", "session-start"}, `{"hookEventName":"SessionStart","conversationId":"c1"}`, "{}"},
+			{"stop", []string{"hook", "stop"}, `{"hook_event_name":"Stop","prompt":"记住我喜欢深色模式","last_assistant_message":"好的"}`, "{}"},
+			{"digest-turn", []string{"hook", "digest-turn", "--endpoint", srv.URL, "--api-key", "wm_k_1234", "--payload-file", payloadFile}, "", ""},
+		} {
+			var out, errBuf bytes.Buffer
+			a := New(config.NewStore(badCfgPath), strings.NewReader(tc.stdin), &out, &errBuf)
+			a.spawnDetached = func(string, []string) error {
+				t.Fatalf("%s: unexpected spawnDetached when WORLD_HOOK_DISABLE=%q", tc.name, envVal)
+				return nil
+			}
+			code := a.Run(context.Background(), tc.args)
+			if code != exitOK {
+				t.Fatalf("%s (WORLD_HOOK_DISABLE=%q): got code=%d, want 0 (stderr=%s)", tc.name, envVal, code, errBuf.String())
+			}
+			if got := strings.TrimSpace(out.String()); got != tc.wantOut {
+				t.Fatalf("%s (WORLD_HOOK_DISABLE=%q): out=%q, want %q", tc.name, envVal, got, tc.wantOut)
+			}
+			if errBuf.Len() != 0 {
+				t.Fatalf("%s (WORLD_HOOK_DISABLE=%q): unexpected stderr %q", tc.name, envVal, errBuf.String())
+			}
+		}
+	}
+}

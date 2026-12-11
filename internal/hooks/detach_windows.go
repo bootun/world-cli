@@ -10,6 +10,9 @@ import (
 const createNewProcessGroup = 0x00000200
 
 func SpawnDetached(bin string, args []string) error {
+	if Disabled() {
+		return nil
+	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = nil

@@ -246,6 +246,10 @@ func (a *App) runHookStatus(args []string, defaults commonFlags) int {
 }
 
 func (a *App) runHookEvent(event string, args []string, defaults commonFlags) int {
+	if hooks.Disabled() {
+		_, _ = a.stdout.Write([]byte("{}\n"))
+		return exitOK
+	}
 	fs := newFlagSet("hook "+event, a.stderr)
 	var common commonFlags
 	registerCommonFlags(fs, &common, defaults)
@@ -310,6 +314,9 @@ func (a *App) dispatchDetachedTurnDigest(cand *hooks.TurnDigestCandidate, common
 }
 
 func (a *App) runHookDigestTurn(ctx context.Context, args []string, defaults commonFlags) int {
+	if hooks.Disabled() {
+		return exitOK
+	}
 	fs := newFlagSet("hook digest-turn", a.stderr)
 	var common commonFlags
 	registerCommonFlags(fs, &common, defaults)

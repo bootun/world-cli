@@ -35,7 +35,19 @@ const (
 	AntigravityHookName = "world-machine"
 	DefaultCommandBin   = "world"
 	DefaultTimeoutSec   = 10
+	EnvHookDisable      = "WORLD_HOOK_DISABLE"
 )
+
+// Disabled reports whether runtime hooks are disabled via WORLD_HOOK_DISABLE
+// (1, true, or yes, case-insensitive after trimming whitespace).
+func Disabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvHookDisable))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
 
 const (
 	SessionStartPrompt = "World Machine memory (`world`) is active. " +
@@ -665,6 +677,9 @@ func parsePayload(raw []byte) map[string]any {
 }
 
 func HandleSessionStart(rawStdin []byte, dialectOverride string, authenticated bool) ([]byte, error) {
+	if Disabled() {
+		return []byte("{}\n"), nil
+	}
 	payload := parsePayload(rawStdin)
 	dialect := DetectDialect(payload, dialectOverride)
 	if !authenticated {
@@ -703,7 +718,7 @@ func HandleStop(_ []byte, _ string, _ bool) ([]byte, error) {
 // InspectStopTurn inspects the Stop hook payload and optional transcript to
 // determine whether the completed turn warrants background memory digestion.
 func InspectStopTurn(rawStdin []byte, dialectOverride string, authenticated bool) (*TurnDigestCandidate, bool) {
-	if !authenticated {
+	if Disabled() || !authenticated {
 		return nil, false
 	}
 	payload := parsePayload(rawStdin)
@@ -761,7 +776,7 @@ func InspectStopTurn(rawStdin []byte, dialectOverride string, authenticated bool
 // ClaimAndStageTurn deduplicates a turn against the local transcript cursor and
 // stages a 0600 payload file for the detached `world hook digest-turn` worker.
 func ClaimAndStageTurn(cacheRoot string, cand *TurnDigestCandidate) (string, bool, error) {
-	if cand == nil || cand.TurnDigestKey == "" {
+	if Disabled() || cand == nil || cand.TurnDigestKey == "" {
 		return "", false, nil
 	}
 	cursorDir := filepath.Join(cacheRoot, "hook-cursors")

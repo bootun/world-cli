@@ -347,3 +347,46 @@ func TestResolveCommandBinAndQuotedPaths(t *testing.T) {
 		t.Fatalf("expected isWorldHookCommand to recognize %q", cmd)
 	}
 }
+
+func TestWorldHookDisableSuppressesRuntimeHooks(t *testing.T) {
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"no", false},
+		{"1", true},
+		{"true", true},
+		{" TRUE ", true},
+		{"Yes", true},
+		{"  yes\t", true},
+	} {
+		t.Setenv(EnvHookDisable, tc.val)
+		if got := Disabled(); got != tc.want {
+			t.Fatalf("Disabled() for %q = %v, want %v", tc.val, got, tc.want)
+		}
+	}
+
+	t.Setenv(EnvHookDisable, " TRUE ")
+	out, err := HandleSessionStart([]byte(`{"hookEventName":"SessionStart","conversationId":"c1"}`), DialectAuto, true)
+	if err != nil || strings.TrimSpace(string(out)) != "{}" {
+		t.Fatalf("expected quiet {} on disabled HandleSessionStart, got out=%q err=%v", string(out), err)
+	}
+	if cand, ok := InspectStopTurn([]byte(`{"hook_event_name":"Stop","prompt":"记住我喜欢深色模式","last_assistant_message":"已记住"}`), DialectAuto, true); ok || cand != nil {
+		t.Fatalf("expected InspectStopTurn disabled, got ok=%v cand=%+v", ok, cand)
+	}
+	cacheDir := t.TempDir()
+	spoolPath, claimed, err := ClaimAndStageTurn(cacheDir, &TurnDigestCandidate{
+		CursorScope:   "session:s1",
+		TurnDigestKey: "deadbeef",
+		UserText:      "remember this",
+	})
+	if err != nil || claimed || spoolPath != "" {
+		t.Fatalf("expected ClaimAndStageTurn disabled, got path=%q claimed=%v err=%v", spoolPath, claimed, err)
+	}
+	if err := SpawnDetached("/nonexistent/binary", []string{"hook", "digest-turn"}); err != nil {
+		t.Fatalf("expected SpawnDetached disabled to return nil, got %v", err)
+	}
+}
