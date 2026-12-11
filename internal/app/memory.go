@@ -280,10 +280,110 @@ func (a *App) runFix(ctx context.Context, args []string, defaults commonFlags) i
 	return exitOK
 }
 
+func (a *App) runBriefing(ctx context.Context, args []string, defaults commonFlags) int {
+	var common commonFlags
+	var asOf string
+	var since string
+	var tzFlag string
+	var ifNoneMatch string
+	var maxEntities uint
+	var maxOpenLoops uint
+	var maxProfileFacts uint
+	var entityTypes kvList
+
+	fs := newFlagSet("world briefing", a.stderr)
+	registerCommonFlags(fs, &common, defaults)
+	fs.UintVar(&maxEntities, "max-entities", 0, "maximum number of entities to return (0 omits entities)")
+	fs.UintVar(&maxOpenLoops, "max-open-loops", 0, "maximum number of open loops to return (0 omits open loops)")
+	fs.UintVar(&maxProfileFacts, "max-profile-facts", 0, "maximum number of profile facts to return (0 omits profile facts)")
+	fs.Var(&entityTypes, "type", "filter entities by canonical type (repeatable)")
+	fs.StringVar(&since, "since", "", "only include items updated at or after this time")
+	fs.StringVar(&asOf, "as-of", "", "snapshot valid at this time (RFC3339, YYYY-MM-DD, or unix ms)")
+	fs.StringVar(&ifNoneMatch, "if-none-match", "", "conditional ETag for 304 Not Modified")
+	fs.StringVar(&tzFlag, "timezone", "", "IANA timezone used for formatting/parsing dates")
+
+	vflags := commonValueFlags()
+	vflags["max-entities"] = true
+	vflags["max-open-loops"] = true
+	vflags["max-profile-facts"] = true
+	vflags["type"] = true
+	vflags["since"] = true
+	vflags["as-of"] = true
+	vflags["if-none-match"] = true
+	vflags["timezone"] = true
+
+	if err := fs.Parse(reorderArgs(args, vflags)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitUsage
+	}
+	if fs.NArg() > 0 {
+		return a.usageFail(fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+
+	res, err := a.store.Resolve(common.profile, common.endpoint, common.apiKey)
+	if err != nil {
+		return a.fail(err)
+	}
+	if res.APIKey == "" {
+		return a.unauthFail()
+	}
+
+	tz, err := ResolveTimezone(tzFlag, res.Timezone)
+	if err != nil {
+		return a.usageFail(err)
+	}
+	sinceMs, err := ParseTimeMs(since, tz)
+	if err != nil {
+		return a.usageFail(err)
+	}
+	asOfMs, err := ParseTimeMs(asOf, tz)
+	if err != nil {
+		return a.usageFail(err)
+	}
+
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	req := client.BriefingRequest{
+		EntityTypes:     entityTypes,
+		SinceMs:         sinceMs,
+		AsOfValidTimeMs: asOfMs,
+		IfNoneMatch:     strings.TrimSpace(ifNoneMatch),
+	}
+	if setFlags["max-entities"] {
+		req.MaxEntities = client.Uint32(uint32(maxEntities))
+	}
+	if setFlags["max-open-loops"] {
+		req.MaxOpenLoops = client.Uint32(uint32(maxOpenLoops))
+	}
+	if setFlags["max-profile-facts"] {
+		req.MaxProfileFacts = client.Uint32(uint32(maxProfileFacts))
+	}
+
+	c := a.newClient(res.Endpoint, res.APIKey)
+	out, err := c.GetBriefing(ctx, req)
+	if err != nil {
+		return a.fail(err)
+	}
+
+	if common.jsonOut || res.Output == "json" {
+		_ = writeJSONMode(a.stdout, out, common.pretty)
+		return exitOK
+	}
+	printBriefing(a.stdout, out, tz)
+	return exitOK
+}
+
 func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags) int {
 	var common commonFlags
 	var asOf string
 	var tzFlag string
+	var mode string
+	var seeds kvList
 	var maxEntities uint
 	var maxEvents uint
 	var maxComponents uint
@@ -292,6 +392,8 @@ func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags
 	registerCommonFlags(fs, &common, defaults)
 	fs.StringVar(&asOf, "as-of", "", "query world state valid at this time (RFC3339, YYYY-MM-DD, or unix ms)")
 	fs.StringVar(&tzFlag, "timezone", "", "IANA timezone used for formatting/parsing dates")
+	fs.StringVar(&mode, "mode", "", "retrieval mode: hybrid (default) or fast (lexical/index only)")
+	fs.Var(&seeds, "seed", "entity ID to softly boost during ranking (repeatable)")
 	fs.UintVar(&maxEntities, "max-entities", 0, "maximum number of entities to return (0 disables entity recall)")
 	fs.UintVar(&maxEvents, "max-events", 0, "maximum number of raw memories to return (0 disables raw memory recall)")
 	fs.UintVar(&maxComponents, "max-components", 0, "maximum number of components per entity (0 omits entity components)")
@@ -299,6 +401,8 @@ func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags
 	vflags := commonValueFlags()
 	vflags["as-of"] = true
 	vflags["timezone"] = true
+	vflags["mode"] = true
+	vflags["seed"] = true
 	vflags["max-entities"] = true
 	vflags["max-events"] = true
 	vflags["max-components"] = true
@@ -337,9 +441,16 @@ func (a *App) runRecall(ctx context.Context, args []string, defaults commonFlags
 		return a.usageFail(err)
 	}
 
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "" && mode != "hybrid" && mode != "fast" {
+		return a.usageFail(fmt.Errorf("invalid --mode %q (expected hybrid or fast)", mode))
+	}
+
 	req := client.RecallRequest{
 		Query:           query,
 		AsOfValidTimeMs: asOfMs,
+		SeedEntityIDs:   seeds,
+		Mode:            mode,
 	}
 	if setFlags["max-entities"] {
 		req.MaxEntities = client.Uint32(uint32(maxEntities))

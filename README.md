@@ -136,11 +136,23 @@ world recall "Atlas 项目进展" --max-entities 5 --max-events 10 --json
 
 | 参数 | 说明 |
 | --- | --- |
+| `--mode <hybrid\|fast>` | 检索模式：`hybrid`（默认，词法+语义）或 `fast`（仅走词法/索引，跳过远程 embedding） |
+| `--seed <entity_id>` | 软加权种子实体 ID（可重复传入），常配合 `world briefing` 返回的 `entityId` 下钻 |
 | `--as-of <time>` | 查询该历史时刻成立的状态快照（支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS`、RFC3339 或 Unix 时间戳） |
-| `--max-entities <n>` | 返回实体数量上限（1..100，默认服务端缺省值） |
-| `--max-events <n>` | 返回原文记忆数量上限（1..100，默认服务端缺省值） |
+| `--max-entities <n>` | 返回实体数量上限（0..100，默认服务端缺省值） |
+| `--max-events <n>` | 返回原文记忆数量上限（0..100，默认服务端缺省值） |
 | `--timezone <iana>` | 指定时间展示与 `--as-of` 纯日期解析所用的 IANA 时区 |
 | `--json` | 输出完整结构化 JSON（推荐在 AI Agent 与自动化脚本中始终开启） |
+
+### 2.5 顶层状态简报（`world briefing`）
+
+免 `query` 拉取预物化的世界顶层快照（`profile` 稳定事实、活跃 `entities` 摘要与别名、以及未关闭的 `openLoops`），支持标准 HTTP `ETag` / `304` 条件缓存（别名 `world snapshot`）：
+
+```sh
+world briefing --json
+world briefing --max-entities 10 --type project --json
+world briefing --if-none-match '"12"' --json
+```
 
 ### 3. 作废与改写错误记忆（`world forget` / `world fix`）
 

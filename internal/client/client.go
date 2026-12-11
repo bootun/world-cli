@@ -157,14 +157,87 @@ type ComponentView struct {
 	EpistemicStatus string         `json:"epistemicStatus,omitempty"`
 }
 
+type RelationView struct {
+	RelationType   string `json:"relationType,omitempty"`
+	Direction      string `json:"direction,omitempty"`
+	TargetEntityID string `json:"targetEntityId,omitempty"`
+	TargetName     string `json:"targetName,omitempty"`
+	Note           string `json:"note,omitempty"`
+	UpdatedAtMs    Int64  `json:"updatedAtMs,omitempty"`
+}
+
+type OpenLoopView struct {
+	ID             string `json:"id,omitempty"`
+	EntityID       string `json:"entityId,omitempty"`
+	EntityName     string `json:"entityName,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	Status         string `json:"status,omitempty"`
+	DueAtMs        Int64  `json:"dueAtMs,omitempty"`
+	UpdatedAtMs    Int64  `json:"updatedAtMs,omitempty"`
+	SourceMemoryID string `json:"sourceMemoryId,omitempty"`
+}
+
 type EntityView struct {
 	EntityID          string                   `json:"entityId"`
 	CanonicalName     string                   `json:"canonicalName"`
 	EntityType        string                   `json:"entityType,omitempty"`
 	Aliases           []string                 `json:"aliases,omitempty"`
+	Summary           string                   `json:"summary,omitempty"`
+	UpdatedAtMs       Int64                    `json:"updatedAtMs,omitempty"`
 	Components        map[string]ComponentView `json:"components,omitempty"`
 	TotalComponents   uint32                   `json:"totalComponents,omitempty"`
 	OmittedComponents uint32                   `json:"omittedComponents,omitempty"`
+	Relations         []RelationView           `json:"relations,omitempty"`
+	OpenLoops         []OpenLoopView           `json:"openLoops,omitempty"`
+}
+
+type ProfileFact struct {
+	Key             string `json:"key"`
+	Value           any    `json:"value"`
+	UpdatedAtMs     Int64  `json:"updatedAtMs,omitempty"`
+	SourceMemoryID  string `json:"sourceMemoryId,omitempty"`
+	EpistemicStatus string `json:"epistemicStatus,omitempty"`
+}
+
+type BriefingEntity struct {
+	EntityID      string   `json:"entityId"`
+	CanonicalName string   `json:"canonicalName"`
+	EntityType    string   `json:"entityType,omitempty"`
+	Aliases       []string `json:"aliases,omitempty"`
+	Summary       string   `json:"summary,omitempty"`
+	UpdatedAtMs   Int64    `json:"updatedAtMs,omitempty"`
+	LastSeenAtMs  Int64    `json:"lastSeenAtMs,omitempty"`
+	MentionCount  uint32   `json:"mentionCount,omitempty"`
+	Salience      float32  `json:"salience,omitempty"`
+	OpenLoopCount uint32   `json:"openLoopCount,omitempty"`
+}
+
+type BriefingBudget struct {
+	OmittedEntities     uint32 `json:"omittedEntities,omitempty"`
+	OmittedOpenLoops    uint32 `json:"omittedOpenLoops,omitempty"`
+	OmittedProfileFacts uint32 `json:"omittedProfileFacts,omitempty"`
+}
+
+type BriefingRequest struct {
+	MaxEntities     *uint32
+	MaxOpenLoops    *uint32
+	MaxProfileFacts *uint32
+	EntityTypes     []string
+	SinceMs         int64
+	AsOfValidTimeMs int64
+	IfNoneMatch     string
+}
+
+type BriefingResponse struct {
+	Version       string           `json:"version,omitempty"`
+	GeneratedAtMs Int64            `json:"generatedAtMs,omitempty"`
+	Profile       []ProfileFact    `json:"profile,omitempty"`
+	Entities      []BriefingEntity `json:"entities,omitempty"`
+	OpenLoops     []OpenLoopView   `json:"openLoops,omitempty"`
+	Budget        *BriefingBudget  `json:"budget,omitempty"`
+	ETag          string           `json:"etag,omitempty"`
+	NotModified   bool             `json:"notModified,omitempty"`
 }
 
 type GetEntityResponse struct {
@@ -177,6 +250,8 @@ type RecallRequest struct {
 	MaxEvents              *uint32
 	MaxComponentsPerEntity *uint32
 	AsOfValidTimeMs        int64
+	SeedEntityIDs          []string
+	Mode                   string
 }
 
 type MemoryView struct {
@@ -196,6 +271,7 @@ type RecallResponse struct {
 	Entities []EntityView  `json:"entities"`
 	Memories []MemoryView  `json:"memories"`
 	Budget   *RecallBudget `json:"budget,omitempty"`
+	Degraded []string      `json:"degraded,omitempty"`
 }
 
 type Client struct {
@@ -308,6 +384,14 @@ func (c *Client) Recall(ctx context.Context, req RecallRequest) (RecallResponse,
 	if req.AsOfValidTimeMs != 0 {
 		q.Set("asOfValidTimeMs", strconv.FormatInt(req.AsOfValidTimeMs, 10))
 	}
+	for _, seed := range req.SeedEntityIDs {
+		if s := strings.TrimSpace(seed); s != "" {
+			q.Add("seedEntityIds", s)
+		}
+	}
+	if mode := strings.TrimSpace(req.Mode); mode != "" {
+		q.Set("mode", mode)
+	}
 	var out RecallResponse
 	err := c.doJSON(ctx, http.MethodGet, "/v1/memories:recall?"+q.Encode(), nil, nil, &out)
 	if out.Entities == nil {
@@ -317,6 +401,71 @@ func (c *Client) Recall(ctx context.Context, req RecallRequest) (RecallResponse,
 		out.Memories = []MemoryView{}
 	}
 	return out, err
+}
+
+func (c *Client) GetBriefing(ctx context.Context, req BriefingRequest) (BriefingResponse, error) {
+	q := url.Values{}
+	if req.MaxEntities != nil {
+		q.Set("maxEntities", strconv.FormatUint(uint64(*req.MaxEntities), 10))
+	}
+	if req.MaxOpenLoops != nil {
+		q.Set("maxOpenLoops", strconv.FormatUint(uint64(*req.MaxOpenLoops), 10))
+	}
+	if req.MaxProfileFacts != nil {
+		q.Set("maxProfileFacts", strconv.FormatUint(uint64(*req.MaxProfileFacts), 10))
+	}
+	for _, t := range req.EntityTypes {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			q.Add("entityTypes", trimmed)
+		}
+	}
+	if req.SinceMs != 0 {
+		q.Set("sinceMs", strconv.FormatInt(req.SinceMs, 10))
+	}
+	if req.AsOfValidTimeMs != 0 {
+		q.Set("asOfValidTimeMs", strconv.FormatInt(req.AsOfValidTimeMs, 10))
+	}
+	path := "/v1/briefing"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return BriefingResponse{}, err
+	}
+	c.applyDefaultHeaders(httpReq)
+	httpReq.Header.Set("Accept", "application/json")
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	if inm := strings.TrimSpace(req.IfNoneMatch); inm != "" {
+		httpReq.Header.Set("If-None-Match", inm)
+	}
+	res, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return BriefingResponse{}, err
+	}
+	defer res.Body.Close()
+	etag := strings.TrimSpace(res.Header.Get("ETag"))
+	if res.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		return BriefingResponse{ETag: etag, NotModified: true}, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
+	if err != nil {
+		return BriefingResponse{}, err
+	}
+	if res.StatusCode >= 400 {
+		return BriefingResponse{}, parseAPIError(res.StatusCode, raw)
+	}
+	var out BriefingResponse
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return BriefingResponse{}, err
+		}
+	}
+	out.ETag = etag
+	return out, nil
 }
 
 func (c *Client) GetEntity(ctx context.Context, entityID string, asOfValidTimeMs int64) (GetEntityResponse, error) {

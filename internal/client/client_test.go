@@ -226,6 +226,9 @@ func TestAllRequestsIncludeCLIVersionHeaders(t *testing.T) {
 			_, _ = w.Write([]byte(`{"targetEntityId":"ent_1","sourceEntityId":"ent_2","mergeTxId":"11","deduplicated":false}`))
 		case "/v1/memories:digest":
 			_, _ = w.Write([]byte(`{"eventIds":["evt_3"],"skipped":false}`))
+		case "/v1/briefing":
+			w.Header().Set("ETag", `"5"`)
+			_, _ = w.Write([]byte(`{"version":"5","entities":[]}`))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -261,9 +264,12 @@ func TestAllRequestsIncludeCLIVersionHeaders(t *testing.T) {
 	if _, err := c.DigestTurn(ctx, DigestTurnRequest{UserText: "u", AssistantText: "a"}); err != nil {
 		t.Fatalf("DigestTurn: %v", err)
 	}
+	if _, err := c.GetBriefing(ctx, BriefingRequest{}); err != nil {
+		t.Fatalf("GetBriefing: %v", err)
+	}
 
-	if len(seen) != 9 {
-		t.Fatalf("expected 9 requests, got %d", len(seen))
+	if len(seen) != 10 {
+		t.Fatalf("expected 10 requests, got %d", len(seen))
 	}
 	wantUA := "world-cli/" + version.Version
 	for _, req := range seen {
@@ -292,5 +298,49 @@ func TestAllRequestsIncludeCLIVersionHeaders(t *testing.T) {
 	}
 	if len(seen) != 1 || seen[0].version != "1.2.3" || seen[0].ua != "my-agent/9.9" {
 		t.Fatalf("unexpected custom UA headers: %+v", seen)
+	}
+}
+
+func TestGetBriefingAndRecallV2Params(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/briefing":
+			if got := r.Header.Get("If-None-Match"); got == `"9"` {
+				w.Header().Set("ETag", `"9"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			if r.URL.Query().Get("maxEntities") != "6" || r.URL.Query().Get("entityTypes") != "project" {
+				t.Errorf("unexpected briefing query: %s", r.URL.RawQuery)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"9"`)
+			_, _ = w.Write([]byte(`{"version":"9","generatedAtMs":"1765437600000","entities":[{"entityId":"e1","canonicalName":"world-machine","entityType":"project","summary":"v2 live"}],"openLoops":[{"id":"l1","title":"Check cutover"}]}`))
+		case "/v1/memories:recall":
+			q := r.URL.Query()
+			if q.Get("mode") != "fast" || len(q["seedEntityIds"]) != 2 {
+				t.Errorf("unexpected recall query: %s", r.URL.RawQuery)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"entities":[{"entityId":"e1","canonicalName":"world-machine","summary":"v2 live","relations":[{"relationType":"runs_on","direction":"out","targetName":"prod-hk"}]}],"memories":[],"degraded":["semantic"]}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "wm_k_test")
+	ctx := context.Background()
+	b, err := c.GetBriefing(ctx, BriefingRequest{MaxEntities: Uint32(6), EntityTypes: []string{"project"}})
+	if err != nil || b.NotModified || b.ETag != `"9"` || b.Version != "9" || len(b.Entities) != 1 || len(b.OpenLoops) != 1 {
+		t.Fatalf("unexpected briefing response: %+v err=%v", b, err)
+	}
+	b304, err := c.GetBriefing(ctx, BriefingRequest{IfNoneMatch: b.ETag})
+	if err != nil || !b304.NotModified || b304.ETag != `"9"` {
+		t.Fatalf("expected 304 response, got %+v err=%v", b304, err)
+	}
+	rec, err := c.Recall(ctx, RecallRequest{Query: "world-machine", Mode: "fast", SeedEntityIDs: []string{"e1", "e2"}})
+	if err != nil || len(rec.Entities) != 1 || rec.Entities[0].Summary != "v2 live" || len(rec.Entities[0].Relations) != 1 || len(rec.Degraded) != 1 {
+		t.Fatalf("unexpected recall response: %+v err=%v", rec, err)
 	}
 }

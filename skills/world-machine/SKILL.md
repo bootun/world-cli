@@ -7,24 +7,28 @@ description: Persistent cross-session memory via the `world` CLI across all doma
 
 Use `world` as your external bitemporal memory store across sessions. Do **not** run `world auth status` first—execute `world recall` or `world remember` directly and only prompt `world auth login` if exit code is `3`.
 
-## Step 1: Selective Recall (`world recall`)
+## Step 1: Top-Level Briefing (`world briefing`) & Selective Recall (`world recall`)
 
-Run `world recall` **before** starting work **only when cross-session memory can supply context absent from local files**:
-- References to prior conversations or decisions (`"之前"`, `"上次"`, `"那个服务器"`, `"按原来的方案"`).
-- External infrastructure, servers, IPs, domains, hardware specs, accounts, or environments not checked into the current repo.
-- Cross-project architecture/business background or user personal preferences/constraints.
-- Point-in-time historical queries (`--as-of "2026-01-15"`).
+- Use `world briefing --json` when you need a fast, pre-materialized overview of current active projects, profile facts, and open loops (no search query required; supports `--max-entities`, `--max-open-loops`, `--type`, and `--if-none-match "<etag>"`).
+- Run `world recall` **before** starting work **only when cross-session memory can supply context absent from local files**:
+  - References to prior conversations or decisions (`"之前"`, `"上次"`, `"那个服务器"`, `"按原来的方案"`).
+  - External infrastructure, servers, IPs, domains, hardware specs, accounts, or environments not checked into the current repo.
+  - Cross-project architecture/business background or user personal preferences/constraints.
+  - Point-in-time historical queries (`--as-of "2026-01-15"`).
 
 **SKIP `world recall`** for self-contained single-repository code reading, local UI/CSS tweaks, build/test log debugging, or generic programming Q&A.
 
 ```sh
+world briefing --json
 world recall "<2-4 specific keywords: project, host, person, or topic>" --max-entities 5 --max-events 8 --json
+world recall "<exact project, host, or IP>" --mode fast --json
 ```
 
 - Keep queries focused on 2–4 specific identifiers (project name, host/IP, domain, person, or feature term) rather than long generic keyword lists.
+- Pass `--mode fast` for lexical/index-only recall when looking up exact names/hosts/IPs without waiting for remote embedding; pass repeatable `--seed <entity_id>` to softly anchor entities returned by `world briefing`.
 - Output is compact single-line JSON (`--pretty` for indented human inspection).
 - Pass `--max-entities 0` when you only want raw `memories`, or `--max-events 0` for `entities` only.
-- Each entity returns its top query-relevant components (`--max-components <n>`, default `5`). If `omittedComponents > 0` and you need the entity's full profile, drill down with:
+- Each entity returns its `summary`, current facts (`components`, capped via `--max-components <n>`, default `5`), normalized `relations`, and active `openLoops`. If `omittedComponents > 0` and you need the entity's full card, drill down with:
   ```sh
   world entity get <entity_id> [--as-of "2026-01-15"] --json
   ```

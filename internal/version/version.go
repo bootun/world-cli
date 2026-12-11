@@ -4,4 +4,4 @@ package version
 // It can be overridden at build time via:
 //
 //	-ldflags "-X github.com/bootun/world-cli/internal/version.Version=x.y.z"
-var Version = "0.1.0"
+var Version = "0.2.0"

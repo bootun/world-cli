@@ -108,6 +108,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.runAuth(ctx, subArgs, defaults)
 	case "config":
 		return a.runConfig(subArgs, defaults)
+	case "briefing", "snapshot":
+		return a.runBriefing(ctx, subArgs, defaults)
 	case "remember":
 		return a.runRemember(ctx, subArgs, defaults)
 	case "recall":
@@ -219,8 +221,9 @@ Usage:
   world <command> [flags]
 
 Commands:
+  briefing [flags]        Fetch the compact top-level snapshot of current world state
   remember "<text>"       Record a memory into World Machine
-  recall "<query>"        Recall entities and memories
+  recall "<query>"        Recall entities and memories (--mode hybrid|fast, --seed <id>)
   forget <event_id>       Retract a mistaken memory and roll back its derived state
   fix <event_id> "<text>" Replace a mistaken memory with corrected text
   entity get <id>         Fetch one entity and its components
@@ -241,7 +244,9 @@ Examples:
   world auth login
   world auth login --api-key "$WORLD_API_KEY"
   world remember "Alice moved to Tokyo yesterday." --source notes
+  world briefing --json
   world recall "Where does Alice live?" --json
+  world recall "prod-hk" --mode fast --json
   world recall "Where did Alice live?" --as-of "2026-01-01" --json
   world forget <event_id> --reason "test data"
   world fix <event_id> "My workplace is Shanghai." --json

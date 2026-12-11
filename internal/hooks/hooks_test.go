@@ -296,6 +296,29 @@ func TestHandleStopGuardsAndTriggering(t *testing.T) {
 	if !strings.Contains(cand.ToolSummary, "workspace=smart-core") {
 		t.Fatalf("expected workspace hint in ToolSummary, got %q", cand.ToolSummary)
 	}
+
+	// 9. Reworded assistant continuation within the same TurnIndex yields the same TurnDigestKey.
+	rewordedTranscript := filepath.Join(t.TempDir(), "reword.jsonl")
+	_ = os.WriteFile(rewordedTranscript, []byte(
+		`{"type":"USER_INPUT","content":"把修复推上去发版吧"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"第一版回复：已推送并打标签 v0.3.6。","tool_calls":[{"name":"run_command","args":{"CommandLine":"git push origin main"}}]}`+"\n",
+	), 0o644)
+	p1, _ := json.Marshal(map[string]any{"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "transcriptPath": rewordedTranscript})
+	c1, ok1 := InspectStopTurn(p1, DialectAuto, true)
+	if !ok1 || c1 == nil {
+		t.Fatal("expected first turn candidate")
+	}
+	_ = os.WriteFile(rewordedTranscript, []byte(
+		`{"type":"USER_INPUT","content":"把修复推上去发版吧"}`+"\n"+
+			`{"type":"PLANNER_RESPONSE","content":"第二版改写回复：刚刚已经完成推送和 v0.3.6 发版。","tool_calls":[{"name":"run_command","args":{"CommandLine":"git push origin main"}}]}`+"\n",
+	), 0o644)
+	c2, ok2 := InspectStopTurn(p1, DialectAuto, true)
+	if !ok2 || c2 == nil {
+		t.Fatal("expected second turn candidate")
+	}
+	if c1.TurnDigestKey != c2.TurnDigestKey {
+		t.Fatalf("expected stable TurnDigestKey for same turn index, got %q vs %q", c1.TurnDigestKey, c2.TurnDigestKey)
+	}
 }
 
 func TestResolveCommandBinAndQuotedPaths(t *testing.T) {

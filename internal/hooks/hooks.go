@@ -39,7 +39,7 @@ const (
 
 const (
 	SessionStartPrompt = "World Machine memory (`world`) is active. " +
-		"1) Run `world recall \"<2-4 specific keywords: project, host, person, or topic>\" --max-entities 5 --max-events 8 --json` FIRST only when cross-session memory could supply context absent from local files: prior session references (\"之前/上次\"), external servers/domains/hardware/accounts, cross-project architecture decisions, or user preferences. SKIP `world recall` for self-contained single-repo code reading, local UI styling, build/test log debugging, or generic technical Q&A. " +
+		"1) For a fast top-level snapshot of active projects, profile facts, and open loops, run `world briefing --json`. For targeted cross-session lookup absent from local files—prior session references (\"之前/上次\"), external servers/domains/hardware/accounts, cross-project decisions, or preferences—run `world recall \"<2-4 specific keywords>\" --max-entities 5 --max-events 8 --json` (pass `--mode fast` for lexical-only speed or `--seed <entity_id>` to anchor an entity from briefing). SKIP recall for self-contained single-repo code reading, local UI styling, build/test log debugging, or generic technical Q&A. " +
 		"2) Before finishing any turn where durable preferences, settled decisions, completed deployments/milestones, state changes, ownership updates, factual corrections, or root-cause conclusions emerge, record them quietly with `world remember \"<self-contained statement>\" --source agent --json` (never store secrets, unsettled drafts, or ephemeral chitchat)."
 
 	maxDigestUserBytes      = 4096
@@ -739,7 +739,15 @@ func InspectStopTurn(rawStdin []byte, dialectOverride string, authenticated bool
 			cursorScope = "session:" + convID
 		}
 	}
-	digestKey := sha256Hex(cursorScope + "\x00" + strconv.Itoa(summary.TurnIndex) + "\x00" + userText + "\x00" + assistantText)
+	// Anchor the digest key to (cursorScope, TurnIndex) when available so
+	// multi-step continuations within the same user turn do not re-digest the
+	// turn with slightly reworded assistant output.
+	var digestKey string
+	if cursorScope != "" && (strings.TrimSpace(transcriptPath) != "" || summary.TurnIndex > 0) {
+		digestKey = sha256Hex(cursorScope + "\x00turn\x00" + strconv.Itoa(summary.TurnIndex) + "\x00" + userText)
+	} else {
+		digestKey = sha256Hex(cursorScope + "\x00" + strconv.Itoa(summary.TurnIndex) + "\x00" + userText + "\x00" + assistantText)
+	}
 	return &TurnDigestCandidate{
 		CursorScope:   cursorScope,
 		TurnDigestKey: digestKey,

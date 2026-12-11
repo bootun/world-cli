@@ -21,17 +21,22 @@
 - `world config get <key>` — Read `profile`, `endpoint`, `console-url`, `api-key` (masked), `timezone`, `source`, or `output`.
 - `world config set <key> <value>` — Update a profile setting or switch `profile`.
 
-### Memories & entities
+### Memories, briefings & entities
 
+- `world briefing [--max-entities <n>] [--max-open-loops <n>] [--max-profile-facts <n>] [--type <entity_type>] [--since <time>] [--as-of <time>] [--if-none-match <etag>] [--timezone <iana>] [--json] [--pretty]`
+  - Fetches the pre-materialized top-level snapshot of `profile` facts, active `entities` (with `summary`, `aliases`, `updatedAtMs`, `openLoopCount`), and `openLoops` (alias: `world snapshot`).
+  - Supports HTTP conditional `ETag` caching via `--if-none-match`; returns `{"etag":"...","notModified":true}` on `304 Not Modified`.
 - `world remember "<text>" [--source <label>] [--timezone <iana>] [--occurred-at <time>] [--meta k=v] [--idempotency-key <key>] [--json]`
   - Pass `-` or pipe stdin to write multi-line text.
   - `--meta k=v` is stored on the raw memory archive only and is not indexed or returned by `recall`.
   - Response JSON: `{"eventId":"...","deduplicated":false}`.
-- `world recall "<query>" [--as-of <time>] [--max-entities <n>] [--max-events <n>] [--max-components <n>] [--timezone <iana>] [--json] [--pretty]`
+- `world recall "<query>" [--mode hybrid|fast] [--seed <entity_id>] [--as-of <time>] [--max-entities <n>] [--max-events <n>] [--max-components <n>] [--timezone <iana>] [--json] [--pretty]`
+  - `--mode fast` skips remote embedding for low-latency lexical/index recall; `--mode hybrid` is the default.
+  - `--seed <entity_id>` (repeatable) applies a soft ranking boost without filtering out other hits.
   - `--as-of` accepts RFC3339, `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, or Unix ms/s.
-  - `--max-entities 0` returns raw `memories` only; `--max-events 0` returns `entities` only; `--max-components <n>` caps components per entity (default `5`).
+  - `--max-entities 0` returns raw `memories` only; `--max-events 0` returns `entities` only; `--max-components <n>` caps components/facts per entity (default `5`).
   - `--json` outputs compact single-line JSON (add `--pretty` for indented JSON).
-  - Response JSON: `{"entities":[...],"memories":[{"eventId":"...",...}],"budget":{"omittedComponents":...}}`.
+  - Response JSON: `{"entities":[...],"memories":[{"eventId":"...",...}],"budget":{"omittedComponents":...},"degraded":[...]}`.
 - `world forget <event_id> [--reason "<text>"] [--redact] [--idempotency-key <key>] [--json]`
   - Retracts a mistakenly recorded memory, hides it from recall/history, and rolls back its derived state. Pass `--redact` to irreversibly scrub stored text.
   - Response JSON: `{"eventId":"...","status":"retracted","deduplicated":false}`.
